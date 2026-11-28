@@ -1,19 +1,44 @@
 import { useEffect, useState } from 'react';
-import { doc, setDoc, onSnapshot } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, setDoc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
 import { Settings, Save, Shield, TrendingDown, TrendingUp } from 'lucide-react';
 import { useToast } from './Toast';
 import { type AssetConfig, type SessionConfig, type SessionKey, TICKERS, SESSIONS, DEFAULT_ASSET_CONFIG } from './admin/types';
 import SessionCard from './admin/SessionCard';
+import {
+  fractionToPercentDisplay,
+  isWatchOnlyNonOperableTicker,
+  normalizePartialCloseFraction,
+  validateUiAssetPatch,
+} from '../services/assetConfigGovernance';
 
 export default function AdminPanel() {
   const { toast } = useToast();
+  const [tickerList, setTickerList] = useState<string[]>([...TICKERS]);
   const [activeTicker, setActiveTicker] = useState<string>(TICKERS[0]);
   const [assetConfig, setAssetConfig] = useState<AssetConfig>(DEFAULT_ASSET_CONFIG);
+  const [rawDocSnapshot, setRawDocSnapshot] = useState<Record<string, any> | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   const [editedFields, setEditedFields] = useState<Set<string>>(new Set());
   const [minimalRoiText, setMinimalRoiText] = useState<string>('{}');
   const [minimalRoiError, setMinimalRoiError] = useState(false);
+
+  // Cargar universo real de activos (active_tickers ∪ asset_configs, sin GLOBAL)
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([
+      getDoc(doc(db, 'optimization_config', 'active_tickers')),
+      getDocs(collection(db, 'asset_configs')),
+    ]).then(([activeSnap, cfgsSnap]) => {
+      if (cancelled) return;
+      const set = new Set<string>(TICKERS);
+      const fromActive = activeSnap.exists() && Array.isArray(activeSnap.data()?.tickers) ? activeSnap.data().tickers : [];
+      for (const t of fromActive) if (typeof t === 'string' && t.trim() && t !== 'GLOBAL') set.add(t.trim().toUpperCase());
+      cfgsSnap.forEach((d) => { if (d.id !== 'GLOBAL') set.add(d.id.toUpperCase()); });
+      setTickerList([...set].sort());
+    }).catch((e) => console.warn('No se pudo cargar lista dinámica de activos en AdminPanel:', e));
+    return () => { cancelled = true; };
+  }, []);
 
   // Cargar config del activo seleccionado
   useEffect(() => {
@@ -47,13 +72,24 @@ export default function AdminPanel() {
             oteBos5m: { enabled: false, minScore: 8 },
             oteBos15m: { enabled: false, minScore: 8 },
           };
-          setAssetConfig({ ...DEFAULT_ASSET_CONFIG, ...data, sessions });
+          const rawData = docSnap.data() as Record<string, any>;
+          setRawDocSnapshot(rawData);
+          const hasDisabledReason = typeof rawData.disabledReason === 'string' && rawData.disabledReason.trim().length > 0;
+          const normalizedEnabled = data.enabled === true && !hasDisabledReason && !isWatchOnlyNonOperableTicker(activeTicker);
+          setAssetConfig({
+            ...DEFAULT_ASSET_CONFIG,
+            ...data,
+            enabled: normalizedEnabled,
+            partialClosePct: normalizePartialCloseFraction(data.partialClosePct, 0),
+            sessions,
+          });
           setMinimalRoiText(JSON.stringify(data.minimal_roi ?? {}, null, 1));
           setMinimalRoiError(false);
           setEditedFields(new Set());
         } else {
-          // Inicializar si no existe
-          const newConfig = { ...DEFAULT_ASSET_CONFIG, sessions: {} as Record<string, SessionConfig> };
+          // Inicializar borrador seguro si no existe: JAMÁS nace con enabled=true
+          setRawDocSnapshot(undefined);
+          const newConfig = { ...DEFAULT_ASSET_CONFIG, enabled: false, partialClosePct: 0.5, sessions: {} as Record<string, SessionConfig> };
           SESSIONS.forEach((s: SessionKey) => {
             newConfig.sessions[s] = {
               choch5m: { enabled: true, minScore: 12 },
@@ -117,6 +153,10 @@ export default function AdminPanel() {
   ]);
 
   const handleSave = async () => {
+    if (minimalRoiError) {
+      toast('❌ Corregí el JSON de minimal_roi antes de guardar', 'error');
+      return;
+    }
     setSaving(true);
     try {
       const payload: Record<string, any> = {};
@@ -124,13 +164,23 @@ export default function AdminPanel() {
         if (MANAGED_FIELDS.has(f)) payload[f] = (assetConfig as any)[f];
       }
       if (editedFields.has('sessions')) payload.sessions = assetConfig.sessions;
-      payload.updatedAt = new Date().toISOString();
-      if (Object.keys(payload).length === 1) {
+      if (Object.keys(payload).length === 0) {
         toast('Sin cambios que guardar', 'success');
         setSaving(false);
         return;
       }
-      await setDoc(doc(db, 'asset_configs', activeTicker), payload, { merge: true });
+      const checked = validateUiAssetPatch(activeTicker, rawDocSnapshot, payload);
+      if (!checked.ok) {
+        toast(`❌ ${checked.reason}`, 'error');
+        setSaving(false);
+        return;
+      }
+      const finalPayload = {
+        ...checked.sanitizedPatch,
+        updatedAt: new Date().toISOString(),
+        updatedBy: 'panel:admin',
+      };
+      await setDoc(doc(db, 'asset_configs', activeTicker), finalPayload, { merge: true });
       toast(`✅ Configuración de ${activeTicker} guardada`, 'success');
       setEditedFields(new Set());
     } catch (e) {
@@ -154,9 +204,9 @@ export default function AdminPanel() {
   return (
     <div className="animate-fadeIn" style={{ display: 'flex', gap: '24px', height: 'calc(100vh - 120px)' }}>
       {/* LEFT SIDEBAR - TICKER SELECTOR */}
-      <div style={{ width: '200px', flexShrink: 0, display: 'flex', flexDirection: 'column', gap: '8px' }}>
-        <h3 style={{ fontSize: '0.8rem', color: '#888', textTransform: 'uppercase', marginBottom: '8px' }}>Activos</h3>
-        {TICKERS.map((ticker: string) => (
+      <div style={{ width: '200px', flexShrink: 0, display: 'flex', flexDirection: 'column', gap: '8px', overflowY: 'auto' }}>
+        <h3 style={{ fontSize: '0.8rem', color: '#888', textTransform: 'uppercase', marginBottom: '8px' }}>Activos ({tickerList.length})</h3>
+        {tickerList.map((ticker: string) => (
           <button
             key={ticker}
             onClick={() => setActiveTicker(ticker)}
@@ -329,9 +379,9 @@ export default function AdminPanel() {
                 <label style={{ fontSize: '0.75rem', color: '#888' }}>OTE Entry %</label>
                 <input type="number" value={assetConfig.oteEntryPercent} onChange={e => handleChange('oteEntryPercent', parseFloat(e.target.value))} style={inputClass} />
               </div>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', color: '#e6e6e6' }}>
-                <input type="checkbox" checked={assetConfig.enabled} onChange={e => handleChange('enabled', e.target.checked)} style={{ accentColor: '#00e676', width: '16px', height: '16px' }} />
-                Activo operando
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', color: isWatchOnlyNonOperableTicker(activeTicker) ? '#888' : '#e6e6e6' }} title={isWatchOnlyNonOperableTicker(activeTicker) ? 'Restringido a modo WATCH (sin operar por regla operativa)' : undefined}>
+                <input type="checkbox" disabled={isWatchOnlyNonOperableTicker(activeTicker)} checked={assetConfig.enabled && !isWatchOnlyNonOperableTicker(activeTicker)} onChange={e => handleChange('enabled', e.target.checked)} style={{ accentColor: '#00e676', width: '16px', height: '16px' }} />
+                {isWatchOnlyNonOperableTicker(activeTicker) ? 'WATCH (sin operar)' : 'Activo operando'}
               </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', color: '#e6e6e6' }}>
                 <input type="checkbox" checked={assetConfig.autoTrading ?? true} onChange={e => handleChange('autoTrading', e.target.checked)} style={{ accentColor: '#00e676', width: '16px', height: '16px' }} />
@@ -349,8 +399,8 @@ export default function AdminPanel() {
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '12px' }}>
             <div>
               <label style={{ fontSize: '0.75rem', color: '#888' }}>Cierre Parcial TP1 (%)</label>
-              <input type="number" step="5" min="0" max="100" value={assetConfig.partialClosePct ?? 0} onChange={e => handleChange('partialClosePct', parseFloat(e.target.value) || 0)} style={inputClass} />
-              <div style={{ fontSize: '0.65rem', color: '#666', marginTop: '4px' }}>0 = sin toma parcial</div>
+              <input type="number" step="5" min="0" max="100" value={fractionToPercentDisplay(assetConfig.partialClosePct)} onChange={e => handleChange('partialClosePct', normalizePartialCloseFraction(parseFloat(e.target.value) || 0, 0))} style={inputClass} />
+              <div style={{ fontSize: '0.65rem', color: '#666', marginTop: '4px' }}>0 = sin toma parcial (se guarda en fracción 0..1)</div>
             </div>
             <div>
               <label style={{ fontSize: '0.75rem', color: '#888' }}>SL tras TP1</label>

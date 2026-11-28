@@ -17,6 +17,7 @@ import { createHash } from 'node:crypto';
 import { recordMacroImpulse, selectMacroImpulse, updateMacroImpulses } from '../engine/MacroImpulse.js';
 import { z } from 'zod';
 import { RadarZone, ImpulseLeg, RadarState, ActiveTrade, AssetSessionConfigSchema, GlobalPortfolioConfig, SessionSchema, extractMgmtOverrides, normalizePartialClosePct, DEFAULT_BIAS_CONFLUENCE, BiasConfluenceConfig } from '../engine/Types.js';
+import { isWatchOnlyTicker } from '../engine/AssetConfigGovernance.js';
 
 type SessionConfig = z.infer<typeof SessionSchema>;
 import { StateStore, createStateStore } from '../engine/StateStore.js';
@@ -1413,6 +1414,14 @@ if (db) {
                 const data = parsed.data;
                 // Pure validation only: never writes or enables a live profile.
                 resolveExecutionPolicy(data.executionPolicy);
+                const rawDisabledReason = typeof (data as any).disabledReason === 'string' ? (data as any).disabledReason.trim() : '';
+                const watchOnlyBlocked = typeof isWatchOnlyTicker === 'function'
+                    ? isWatchOnlyTicker(doc.id)
+                    : String(doc.id || '').toUpperCase() === 'USDCAD';
+                if (watchOnlyBlocked && data.enabled === true) {
+                    console.warn(`[CONFIG] 🛡️ ${doc.id} tiene restricción operativa WATCH-only: ignorando enabled=true en memoria viva.`);
+                }
+                const effectiveEnabled = data.enabled === true && rawDisabledReason.length === 0 && !watchOnlyBlocked;
                 globalState.assetSessionConfigs.set(doc.id, {
                     minPointsForBuy: data.minPointsForBuy || globalState.dynamicBotConfig.minPointsForBuy,
                     minPointsForSell: data.minPointsForSell || globalState.dynamicBotConfig.minPointsForSell,
@@ -1420,12 +1429,12 @@ if (db) {
                     fixedRR: data.fixedRR !== undefined ? data.fixedRR : globalState.dynamicBotConfig.fixedRR,
                     oteEntryPercent: data.oteEntryPercent !== undefined ? data.oteEntryPercent : globalState.dynamicBotConfig.oteEntryPercent,
                     entryTrigger: data.entryTrigger || globalState.dynamicBotConfig.entryTrigger,
-                    enabled: data.enabled === true, // 🛡️ opt-in explícito: docs sin 'enabled' NO operan
+                    enabled: effectiveEnabled, // 🛡️ opt-in explícito + sin disabledReason + bloqueo duro USDCAD WATCH-only
                     maxSellsPerDay: data.maxSellsPerDay || 0,
                     sellScorePenalty: data.sellScorePenalty || 0,
                     maxBuysPerDay: data.maxBuysPerDay || 0,
                     buyScorePenalty: data.buyScorePenalty || 0,
-                    partialClosePct: data.partialClosePct,
+                    partialClosePct: data.partialClosePct !== undefined ? normalizePartialClosePct(data.partialClosePct, 0.5) : undefined,
                     executionPolicy: data.executionPolicy,
                     executionInstrument: data.executionInstrument,
                     slAfterTp1: data.slAfterTp1,

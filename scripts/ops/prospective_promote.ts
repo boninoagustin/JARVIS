@@ -28,6 +28,9 @@ import { createHash } from 'node:crypto';
 import admin from 'firebase-admin';
 import { configFingerprint } from '../hyperopt/evaluation_protocol.js';
 import { AssetSessionConfigSchema } from '../../src/engine/Types.js';
+import { validateGovernedAssetConfig } from '../../src/engine/AssetConfigGovernance.js';
+import { mapAssetConfig } from '../periodic_opt/selection_context.js';
+import { isEvaluationSource, readBrokerCalendar } from '../periodic_opt/weekly_rollout.js';
 
 const REPO = '/opt/JARVIS';
 const REPORTS_DIR = path.join(REPO, 'scripts/periodic_opt/reports');
@@ -97,10 +100,11 @@ for (const doc of tests.docs) {
   }
 
   // 🛡️ El bot BLOQUEA el activo si asset_configs no pasa el schema (trading.ts:1252).
-  // Nunca escribir un candidato inválido.
+  // Nunca escribir un candidato inválido ni violar invariantes de gobernanza (ej. USDCAD WATCH-only).
   const parsed = AssetSessionConfigSchema.safeParse({ ...candidate, ticker });
-  if (!parsed.success) {
-    console.log(`  ${ticker}: el candidato no pasa AssetSessionConfigSchema, se omite (evita bloquear el activo)`);
+  const governed = validateGovernedAssetConfig(ticker, candidate, { current, preserveOperatorControls: true, normalizeNumbers: false });
+  if (!parsed.success || !governed.ok) {
+    console.log(`  ${ticker}: el candidato no pasa validación (${!governed.ok ? governed.reason : 'AssetSessionConfigSchema'}), se omite`);
     continue;
   }
   if (Array.isArray(t.source_files) && t.source_files.length > 0) {
@@ -135,15 +139,50 @@ for (const doc of tests.docs) {
   }
 
   const at = Date.now();
-  const prevPath = path.join(REPORTS_DIR, `prev_${ticker}_${new Date(at).toISOString().slice(0, 10)}_${at}.json`);
-  const exactWrite = { ...candidate, appliedAt: new Date().toISOString(), source: 'prospective_promote' };
+  const reportTimestamp = Number.isSafeInteger(t.source_report_timestamp) && t.source_report_timestamp > 0
+    ? Number(t.source_report_timestamp)
+    : at;
+  const trackingId = `${ticker}_${reportTimestamp}`;
+  const prevPath = path.join(REPORTS_DIR, `prev_${ticker}_${new Date(at).toISOString().slice(0, 10)}_${reportTimestamp}.json`);
+  const trackingRoot = path.join(REPORTS_DIR, 'rollouts');
+  const trackPath = path.join(trackingRoot, `${trackingId}.json`);
+  // 🛡️ Paridad v2 con weekly_rollout.ts: escribir el candidato EXACTO evaluado sin inyectar campos
+  // extra en asset_configs/{ticker}, para que fp(readback) === fp(candidate) y el seguimiento v2
+  // (evaluateFollowup / rollback automático) reconozca la huella exacta.
+  const exactWrite = JSON.parse(JSON.stringify(candidate));
+  const appliedFp = fp(exactWrite);
   const delta = (ev.candidate?.expectancy ?? 0) - (ev.production?.expectancy ?? 0);
   console.log(`  ${ticker}: CERTIFIED (n=${ev.candidate?.n}/${ev.production?.n}, Δ ${delta.toFixed(3)} R/t) → ${APPLY ? 'aplicando' : 'se aplicaría (dry-run)'}`);
 
   if (!APPLY) { wouldApply++; continue; }
 
-  if (!fs.existsSync(prevPath)) fs.writeFileSync(prevPath, JSON.stringify(current, null, 2));
+  fs.mkdirSync(trackingRoot, { recursive: true });
+  if (!fs.existsSync(prevPath)) fs.writeFileSync(prevPath, JSON.stringify(current, null, 2), { mode: 0o600 });
   const beforeFp = fp(current);
+  const evaluatedBeforeConfig = mapAssetConfig(ticker, current);
+  const evaluatedAppliedConfig = t.candidate_engine_snapshot ?? mapAssetConfig(ticker, exactWrite);
+  const track = {
+    ticker,
+    report_timestamp: reportTimestamp,
+    beforeAsset: current,
+    appliedAsset: exactWrite,
+    live_forecast_ledger: null,
+    before_fingerprint: beforeFp,
+    applied_asset_fingerprint: appliedFp,
+    evaluatedBeforeConfig,
+    evaluatedAppliedConfig,
+    evaluation_end_ms: Number.isSafeInteger(ev.window?.to_ms) ? ev.window.to_ms : at,
+    cache_files: Array.isArray(t.cache_files) ? t.cache_files : [],
+    broker_calendar: readBrokerCalendar(ticker),
+    model_files: Array.isArray(t.model_files) ? t.model_files : [],
+    source_compatibility: [],
+    original_evaluation_source_files: Array.isArray(t.source_files) ? t.source_files : [],
+    source_files: (Array.isArray(t.source_files) ? t.source_files : []).filter((item: any) => isEvaluationSource(String(item.path || ''))),
+  };
+  const tmpTrack = `${trackPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpTrack, JSON.stringify(track, null, 2), { mode: 0o600 });
+  fs.renameSync(tmpTrack, trackPath);
+
   await db.runTransaction(async (tx: any) => {
     const latest = await tx.get(assetRef);
     const openInTx = await tx.get(db.collection('active_trades').where('ticker', '==', ticker).limit(1));
@@ -153,24 +192,65 @@ for (const doc of tests.docs) {
     tx.set(assetRef, exactWrite);
   });
   const readback = (await assetRef.get()).data();
-  if (fp(readback) !== fp(exactWrite)) throw new Error(`${ticker}: readback difiere del asset escrito`);
+  if (fp(readback) !== appliedFp) throw new Error(`${ticker}: readback difiere del asset escrito`);
+  const confirmedAtMs = Date.now();
+
+  const followup = {
+    status: 'PENDING',
+    reason: 'promoción prospectiva certificada; el seguimiento v2 comparará con la configuración anterior',
+  };
+  const application = {
+    status: 'APPLIED',
+    reason: `test prospectivo CERTIFIED (Δ ${delta >= 0 ? '+' : ''}${delta.toFixed(3)} R/t)`,
+    at,
+    confirmed_at_ms: confirmedAtMs,
+    asset_fingerprint: appliedFp,
+    tracking_id: trackingId,
+    source: 'prospective_promote',
+  };
 
   const autoRef = db.collection('optimization_config').doc('auto_state');
+  const auditRef = db.collection('optimization_rollouts').doc(trackingId);
   await db.runTransaction(async (tx: any) => {
     const snap = await tx.get(autoRef);
     const state = snap.exists ? (snap.data() as any) : {};
     const applied = { ...(state.applied || {}) };
-    applied[ticker] = {
-      at, prodOosRef: ev.production.expectancy, metric: 'expectancy_r_per_trade',
-      applied_asset_fingerprint: fp(exactWrite), prev_path: prevPath,
+    const reviews = { ...(state.reviews || {}) };
+    const latest = { ...(state.latest || {}) };
+    const entryV2 = {
+      policy_version: 2,
+      at,
+      confirmed_at_ms: confirmedAtMs,
+      confirmation_pending: false,
+      report_timestamp: reportTimestamp,
+      prodOosRef: ev.production.expectancy,
+      metric: 'expectancy_r_per_trade',
+      applied_asset_fingerprint: appliedFp,
+      prev_path: prevPath,
+      track_path: trackPath,
+      followup,
       source: 'prospective_promote',
     };
-    tx.set(autoRef, { ...state, applied }, { merge: true });
+    applied[ticker] = entryV2;
+    reviews[trackingId] = { ...entryV2, ticker };
+    latest[ticker] = { ...application, report_timestamp: reportTimestamp, followup };
+    tx.set(auditRef, { ...track, application, followup });
+    tx.set(autoRef, { ...state, applied, reviews, latest }, { merge: true });
   });
 
   await doc.ref.set({
     ...t, status: 'PROMOTED', promoted_at_ms: at,
-    promotion: { applied_at: at, previous_fingerprint: beforeFp, applied_fingerprint: fp(exactWrite), prev_path: prevPath, prodOosRef: ev.production.expectancy },
+    promotion: {
+      applied_at: at,
+      confirmed_at_ms: confirmedAtMs,
+      tracking_id: trackingId,
+      previous_fingerprint: beforeFp,
+      applied_fingerprint: appliedFp,
+      prev_path: prevPath,
+      track_path: trackPath,
+      prodOosRef: ev.production.expectancy,
+      policy_version: 2,
+    },
   }, { merge: true });
   appliedCount++;
   notes.push(`• ${ticker}: Δ ${delta >= 0 ? '+' : ''}${delta.toFixed(2)} R/t forward (n cand ${ev.candidate?.n}/prod ${ev.production?.n})`);

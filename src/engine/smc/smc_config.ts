@@ -51,10 +51,40 @@ export function getPreset(name: string): SMCPreset {
 
 import fs from 'fs';
 import path from 'path';
+import { createHash } from 'crypto';
 
 export interface SMCPresetLoadOptions {
     presetFile?: string;
     signalOverrides?: Partial<SMCPreset>;
+}
+
+export interface PresetFileFingerprint {
+    presetPath: string;
+    exists: boolean;
+    mtimeMs: number;
+    size: number;
+    sha256: string;
+}
+
+export function resolveOptimizedPresetPath(ticker: string, options: SMCPresetLoadOptions = {}): string {
+    return options.presetFile ?? path.resolve(process.cwd(), `optimized_preset_${ticker}.json`);
+}
+
+export function readOptimizedPresetFingerprint(ticker: string, options: SMCPresetLoadOptions = {}): PresetFileFingerprint {
+    const presetPath = resolveOptimizedPresetPath(ticker, options);
+    try {
+        if (!fs.existsSync(presetPath)) {
+            return { presetPath, exists: false, mtimeMs: 0, size: 0, sha256: '' };
+        }
+        const st = fs.statSync(presetPath);
+        const raw = fs.readFileSync(presetPath);
+        // Validar JSON sintáctico antes de certificar huella (evita recargar archivo corrupto)
+        JSON.parse(raw.toString('utf8'));
+        const sha256 = createHash('sha256').update(raw).digest('hex');
+        return { presetPath, exists: true, mtimeMs: st.mtimeMs, size: st.size, sha256 };
+    } catch {
+        return { presetPath, exists: false, mtimeMs: -1, size: -1, sha256: 'INVALID_JSON' };
+    }
 }
 
 export function applySMCSignalOverrides(preset: SMCPreset, overrides: Partial<SMCPreset> = {}): SMCPreset {
@@ -80,7 +110,8 @@ export function loadOptimizedPreset(ticker: string, period: string, basePresetNa
             
             let tfKey = '';
             const p = period.toUpperCase();
-            if (p === '15' || p === 'M15' || p === '15M') tfKey = 'M15';
+            if (p === '5' || p === 'M5' || p === '5M') tfKey = 'M5';
+            else if (p === '15' || p === 'M15' || p === '15M') tfKey = 'M15';
             else if (p === '60' || p === '1H' || p === 'H1') tfKey = 'H1';
             else if (p === '240' || p === '4H' || p === 'H4') tfKey = 'H4';
             else if (p === 'D' || p === '1D' || p === 'D1') tfKey = 'D1';

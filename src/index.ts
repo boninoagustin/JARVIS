@@ -307,8 +307,25 @@ async function main() {
     // 🏥 Healthcheck HTTP endpoint (monitoreo local y UptimeRobot)
     // 🔧 Usa SO_REUSEADDR para evitar EADDRINUSE tras reinicios del sistema
     import('http').then(({ createServer }) => {
-        const server = createServer((_req, res) => {
-            const now = Date.now();
+        const server = createServer((req, res) => {
+            if (req.method === 'POST' && req.url === '/reload-presets') {
+                const remote = req.socket?.remoteAddress || '';
+                const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+                if (!isLoopback) {
+                    res.writeHead(403, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ ok: false, error: 'loopback_only' }));
+                    return;
+                }
+                import('./engine/smc/SMCManager.js').then(({ smcManager }) => {
+                    const summary = smcManager.reloadAllPresets(true);
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ ok: true, ...summary }));
+                }).catch((err: any) => {
+                    res.writeHead(500, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ ok: false, error: err?.message || String(err) }));
+                });
+                return;
+            }
             const status = {
                 online: true,
                 uptime: Math.round(process.uptime()),

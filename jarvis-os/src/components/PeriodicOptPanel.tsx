@@ -361,16 +361,27 @@ export default function PeriodicOptPanel() {
 
     const promoteTicker = async (ticker: string) => {
         if (!confirmAction('Promover activo', isFreshReport(scout?.generatedAt),
-            `Agregar ${ticker} al universo de optimización (active_tickers). NO lo habilita a operar: eso es el roster en Salud de Activos.`)) return;
+            `Agregar ${ticker} al universo de optimización (active_tickers) con documento asset_configs en modo WATCH (enabled=false). NO lo habilita a operar.`)) return;
         setPromoting(ticker);
         try {
+            const { buildBrowserWatchAssetConfig } = await import('../services/assetConfigGovernance');
+            const cfgRef = doc(db, 'asset_configs', ticker);
+            const cfgSnap = await getDoc(cfgRef);
+            if (!cfgSnap.exists() || !(cfgSnap.data() as any)?.sessions) {
+                const watchDoc = buildBrowserWatchAssetConfig(
+                    ticker,
+                    'watch: promovido desde Optimización Periódica (en evaluación, sin operar)',
+                    'panel_promote_watch',
+                );
+                await setDoc(cfgRef, cfgSnap.exists() ? { ...watchDoc, ...(cfgSnap.data() as any), enabled: false, sessions: watchDoc.sessions } : watchDoc);
+            }
             const ref = doc(db, 'optimization_config', 'active_tickers');
             const snap = await getDoc(ref);
             const cur: string[] = snap.exists() ? ((snap.data() as any).tickers || []) : [];
             if (cur.includes(ticker)) { toast(`${ticker} ya está en el universo`, 'info'); return; }
             await setDoc(ref, { tickers: [...cur, ticker], updatedAt: new Date().toISOString() }, { merge: true });
             setActiveList([...cur, ticker]);
-            toast(`⚡ ${ticker} PROMOVIDO al universo de optimización (próximo ciclo)`, 'success');
+            toast(`⚡ ${ticker} PROMOVIDO al universo en modo WATCH (enabled=false)`, 'success');
         } catch (e) { console.error(e); toast(`Error promoviendo ${ticker}`, 'error'); }
         finally { setPromoting(null); }
     };

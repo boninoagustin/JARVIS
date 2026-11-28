@@ -2,10 +2,91 @@ import { SMCEngine } from './SMCEngine.js';
 import {buildRolloverFreezeContext, type RolloverRuntimePolicy} from '../RolloverRuntimeContext.js';
 import { OHLCV } from './types.js';
 import { broadcastCandle, broadcastEvent, broadcastState } from '../../services/ws_server.js';
-import { loadOptimizedPreset } from './smc_config.js';
+import { loadOptimizedPreset, readOptimizedPresetFingerprint, type SMCPresetLoadOptions } from './smc_config.js';
 class SMCManager {
     private engines: Map<string, SMCEngine> = new Map();
     private rolloverPolicies = new Map<string, RolloverRuntimePolicy>();
+    private presetShaByTicker = new Map<string, string>();
+    private presetCheckedAtByTicker = new Map<string, number>();
+    private presetOptionsByTicker = new Map<string, SMCPresetLoadOptions>();
+    private static readonly PRESET_POLL_INTERVAL_MS = 30_000;
+
+    private basePresetNameForPeriod(period: string): string {
+        if (['H1', 'H4', 'D1', 'W1'].includes(period) || ['60', '240', 'D'].includes(period)) {
+            return 'Forex - 5. Ultra Agresivo';
+        }
+        return 'Forex - 3. Balanceado';
+    }
+
+    /** Permite fijar opciones de archivo de preset en tests aislados o recarga dirigida. */
+    public configurePresetOptions(ticker: string, options?: SMCPresetLoadOptions): void {
+        if (!options) this.presetOptionsByTicker.delete(ticker);
+        else this.presetOptionsByTicker.set(ticker, { ...options });
+    }
+
+    /**
+     * Recarga en caliente `optimized_preset_<TICKER>.json` para todos los TFs ya instanciados
+     * de `ticker` sin reiniciar el proceso ni perder zonas activas/tendencia/historial.
+     */
+    public reloadTickerPresets(
+        ticker: string,
+        force = false,
+        nowMs = Date.now(),
+    ): { ticker: string; reloaded: boolean; updatedPeriods: string[]; sha256: string; skippedReason?: string } {
+        const lastCheck = this.presetCheckedAtByTicker.get(ticker) ?? 0;
+        if (!force && nowMs - lastCheck < SMCManager.PRESET_POLL_INTERVAL_MS) {
+            return { ticker, reloaded: false, updatedPeriods: [], sha256: this.presetShaByTicker.get(ticker) ?? '', skippedReason: 'throttled' };
+        }
+        this.presetCheckedAtByTicker.set(ticker, nowMs);
+        const opts = this.presetOptionsByTicker.get(ticker);
+        const fp = typeof readOptimizedPresetFingerprint === 'function'
+            ? readOptimizedPresetFingerprint(ticker, opts)
+            : { presetPath: '', exists: false, mtimeMs: 0, size: 0, sha256: '' };
+        if (fp.sha256 === 'INVALID_JSON') {
+            console.warn(`[SMC-MANAGER] ⚠️ Preset inválido/corrupto ignorado en hot-reload para ${ticker} (${fp.presetPath}) — se mantiene preset en memoria.`);
+            return { ticker, reloaded: false, updatedPeriods: [], sha256: this.presetShaByTicker.get(ticker) ?? '', skippedReason: 'invalid_json' };
+        }
+        const prevSha = this.presetShaByTicker.get(ticker);
+        if (prevSha !== undefined && prevSha === fp.sha256 && !force) {
+            return { ticker, reloaded: false, updatedPeriods: [], sha256: fp.sha256, skippedReason: 'unchanged' };
+        }
+        this.presetShaByTicker.set(ticker, fp.sha256);
+
+        const updatedPeriods: string[] = [];
+        for (const [key, engine] of this.engines.entries()) {
+            const sep = key.indexOf(':');
+            if (sep < 0 || key.slice(0, sep) !== ticker) continue;
+            const period = key.slice(sep + 1);
+            const nextPreset = loadOptimizedPreset(ticker, period, this.basePresetNameForPeriod(period), opts);
+            const res = engine.reloadPresetHot(nextPreset);
+            if (res.changed) {
+                updatedPeriods.push(res.rebuiltCalculators.length > 0 ? `${period}(${res.rebuiltCalculators.join(',')})` : period);
+            }
+        }
+        if (updatedPeriods.length > 0) {
+            console.log(`[SMC-MANAGER] 🔄 Preset recargado en caliente para ${ticker} [sha=${(fp.sha256 || 'base').slice(0, 8)}] → ${updatedPeriods.join(', ')}`);
+        }
+        return { ticker, reloaded: updatedPeriods.length > 0, updatedPeriods, sha256: fp.sha256 };
+    }
+
+    public reloadAllPresets(force = true): { checkedTickers: number; reloadedTickers: string[]; details: Array<{ ticker: string; updatedPeriods: string[]; sha256: string }> } {
+        const tickers = new Set<string>();
+        for (const key of this.engines.keys()) {
+            const sep = key.indexOf(':');
+            if (sep > 0) tickers.add(key.slice(0, sep));
+        }
+        const reloadedTickers: string[] = [];
+        const details: Array<{ ticker: string; updatedPeriods: string[]; sha256: string }> = [];
+        const nowMs = Date.now();
+        for (const ticker of tickers) {
+            const r = this.reloadTickerPresets(ticker, force, nowMs);
+            if (r.reloaded) {
+                reloadedTickers.push(ticker);
+                details.push({ ticker, updatedPeriods: r.updatedPeriods, sha256: r.sha256 });
+            }
+        }
+        return { checkedTickers: tickers.size, reloadedTickers, details };
+    }
 
     /** Explicit runtime opt-in only; never reads Firestore or strategy presets. */
     public configureRolloverPolicy(ticker: string, policy?: RolloverRuntimePolicy): void {
@@ -53,11 +134,16 @@ class SMCManager {
     public getEngine(ticker: string, period: string): SMCEngine {
         const key = `${ticker}:${period}`;
         if (!this.engines.has(key)) {
-            let basePresetName = 'Forex - 3. Balanceado';
-            if (['H1', 'H4', 'D1', 'W1'].includes(period) || ['60', '240', 'D'].includes(period)) {
-                basePresetName = 'Forex - 5. Ultra Agresivo';
+            const basePresetName = this.basePresetNameForPeriod(period);
+            const opts = this.presetOptionsByTicker.get(ticker);
+            const fp = typeof readOptimizedPresetFingerprint === 'function'
+                ? readOptimizedPresetFingerprint(ticker, opts)
+                : { presetPath: '', exists: false, mtimeMs: 0, size: 0, sha256: '' };
+            if (fp.sha256 !== 'INVALID_JSON') {
+                this.presetShaByTicker.set(ticker, fp.sha256);
+                this.presetCheckedAtByTicker.set(ticker, Date.now());
             }
-            const preset = loadOptimizedPreset(ticker, period, basePresetName);
+            const preset = loadOptimizedPreset(ticker, period, basePresetName, opts);
             const engine = new SMCEngine(preset, period);
             engine.label = ticker; // 🆕 telemetría de gates: incluir ticker en los logs
             if (['M5', 'M15', 'M30', 'H1', 'H4'].includes(period)) {
@@ -101,6 +187,9 @@ class SMCManager {
     public processLiveCandles(ticker: string, period: string, newCandles: OHLCV[], isHistorical: boolean = false) {
         const key = `${ticker}:${period}`;
         const engine = this.getEngine(ticker, period);
+        if (!isHistorical) {
+            this.reloadTickerPresets(ticker, false);
+        }
 
         // Sort chronologically (oldest first). cTrader sends newest-first;
         // processing in that order corrupts `forming` and breaks the loop.
