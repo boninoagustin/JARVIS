@@ -2,6 +2,7 @@ import { configFingerprint } from '../hyperopt/evaluation_protocol.js';
 import { mapAssetConfig } from './selection_context.js';
 import { evaluateGain } from '../ops/apply_thresholds.js';
 import { AssetSessionConfigSchema } from '../../src/engine/Types.js';
+import { isWatchOnlyTicker } from '../../src/engine/AssetConfigGovernance.js';
 
 /** SHA-256 of JSON-compatible data with sorted object keys, matching worker config hashes. */
 export function assetFingerprint(value: unknown): string {
@@ -70,6 +71,7 @@ export function checkWeeklyCandidate(report: any, current: any, nowMs = Date.now
     const integrity=checkCandidate(report,current,nowMs,false);
     if (!integrity.ok) return integrity;
     const next=report.final_asset_config;
+    if (isWatchOnlyTicker(report.ticker) && next?.enabled === true) return no(`${report.ticker} es WATCH-only (sin operar por regla operativa)`);
     if (!AssetSessionConfigSchema.safeParse(next).success) return no('configuración inválida para el esquema del motor vivo');
     // 03-nov-2026: 'riskPercent' vuelve a la lista: ahora SÍ se usa (override de riesgo
     // por activo en el dispatch, acotado al 3%). El optimizador no debe tocarlo.

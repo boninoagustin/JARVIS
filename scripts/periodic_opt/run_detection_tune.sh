@@ -70,14 +70,20 @@ done
 
 echo "=== $(date +%H:%M:%S) FIN tune semanal. Aplicados: $APPLIED ===" >> "$SUMMARY"
 if [ "$APPLIED" -gt 0 ]; then
-  echo "Reiniciando JARVIS para cargar los presets nuevos..." >> "$SUMMARY"
-  if ! pm2 restart JARVIS --update-env 2>&1 | tail -2 >> "$SUMMARY"; then
-    echo 'TUNE_FAILED: presets persisted but bot restart failed' | tee -a "$SUMMARY"
-    FAILED=$((FAILED + 1))
+  echo "Recargando presets en caliente vía :3691/reload-presets..." >> "$SUMMARY"
+  RELOAD_OUT=$(curl -fsS -m 10 -X POST http://127.0.0.1:3691/reload-presets 2>&1 || true)
+  if printf '%s' "$RELOAD_OUT" | grep -q '"ok":true'; then
+    echo "HOT_RELOAD_OK: $RELOAD_OUT" >> "$SUMMARY"
+  else
+    echo "Hot-reload no disponible ($RELOAD_OUT); fallback a pm2 restart JARVIS..." >> "$SUMMARY"
+    if ! pm2 restart JARVIS --update-env 2>&1 | tail -2 >> "$SUMMARY"; then
+      echo 'TUNE_FAILED: presets persisted but bot reload/restart failed' | tee -a "$SUMMARY"
+      FAILED=$((FAILED + 1))
+    fi
+    # Re-proteger tras el restart (pm2 no preserva oom_score_adj)
+    NEWPID=$(pm2 pid JARVIS 2>/dev/null)
+    [ -n "$NEWPID" ] && echo -1000 > "/proc/$NEWPID/oom_score_adj" 2>/dev/null
   fi
-  # Re-proteger tras el restart (pm2 no preserva oom_score_adj)
-  NEWPID=$(pm2 pid JARVIS 2>/dev/null)
-  [ -n "$NEWPID" ] && echo -1000 > "/proc/$NEWPID/oom_score_adj" 2>/dev/null
 fi
 
 if [ "$FAILED" -gt 0 ]; then

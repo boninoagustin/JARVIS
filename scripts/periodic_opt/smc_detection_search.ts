@@ -469,7 +469,7 @@ async function main() {
       expectedSha: PRESET_SHA_AT_START,   // '' = el preset no existía al evaluar
       build: (cur: any) => {
         const presetJson = { ...(cur || {}) };
-        for (const tf of ['M15', 'H1', 'H4', 'D1']) {
+        for (const tf of ['M5', 'M15', 'H1', 'H4', 'D1']) {
           presetJson[tf] = presetJson[tf] ?? {};
           presetJson[tf].pivot_len = p.pivot_len;
           presetJson[tf].wick_pct = p.min_sweep_wick_pct;

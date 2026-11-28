@@ -3,6 +3,11 @@ import { collection, onSnapshot, doc, getDoc, setDoc } from 'firebase/firestore'
 import { db } from '../firebase';
 import { useToast } from './Toast';
 import { assetRecommendation } from '../services/assetRecommendation';
+import {
+  buildBrowserWatchAssetConfig,
+  isWatchOnlyNonOperableTicker,
+  validateUiAssetPatch,
+} from '../services/assetConfigGovernance';
 
 // Recomendación operativa única desde roster_proposals.
 // detection_health muestra diagnósticos, nunca recomendaciones paralelas de activar/apagar.
@@ -87,15 +92,21 @@ export default function AssetHealthPanel() {
   }, []);
 
   const applyRisk = async (ticker: string, pct: number) => {
-    if (!confirm(`¿Aplicar riesgo ${pct.toFixed(2)}% a ${ticker}? El bot lo toma en caliente (listener de Firestore).`)) return;
+    const checked = validateUiAssetPatch(ticker, cfgs[ticker] as any, { riskPercent: pct });
+    if (!checked.ok) {
+      toast(`❌ ${checked.reason}`, 'error');
+      return;
+    }
+    const safePct = checked.sanitizedPatch.riskPercent as number;
+    if (!confirm(`¿Aplicar riesgo ${safePct.toFixed(2)}% a ${ticker}? El bot lo toma en caliente (listener de Firestore).`)) return;
     try {
       await setDoc(doc(db, 'asset_configs', ticker), {
-        riskPercent: pct,
+        riskPercent: safePct,
         riskPercentUpdatedAt: new Date().toISOString(),
         riskPercentUpdatedBy: 'panel:risk_allocator',
       }, { merge: true });
       await setDoc(doc(db, 'risk_proposals', ticker), { applied: true, appliedAt: new Date().toISOString() }, { merge: true });
-      toast(`✅ ${ticker}: riesgo ${pct.toFixed(2)}% aplicado.`, 'success');
+      toast(`✅ ${ticker}: riesgo ${safePct.toFixed(2)}% aplicado.`, 'success');
     } catch (e: any) {
       toast(`Error aplicando riesgo: ${e.message}`, 'error');
     }
@@ -157,6 +168,10 @@ export default function AssetHealthPanel() {
 
   const activate = async (ticker: string, manual = false) => {
     try {
+      if (isWatchOnlyNonOperableTicker(ticker)) {
+        toast(`❌ ${ticker} está restringido a modo WATCH (sin operar por regla operativa).`, 'error');
+        return;
+      }
       // Re-read evidence when clicked: a background weekly run may have changed the roster.
       const [rp, hp, cp, risk] = await Promise.all([
         getDoc(doc(db, 'roster_proposals', ticker)), getDoc(doc(db, 'detection_health', ticker)),
@@ -173,7 +188,16 @@ export default function AssetHealthPanel() {
         ? `EXCEPCIÓN MANUAL: ${ticker} no tiene una recomendación vigente de activar. ${decision.reason}\n\n¿Activarlo de todos modos con el riesgo configurado? Esto NO cambia su roster ni lo convierte en TRADE recomendado.`
         : `¿Activar ${ticker} según el roster TRADE? Usará el riesgo configurado, sin aumentarlo. Las propuestas de riesgo se aprueban por separado.`;
       if (!confirm(message)) return;
-      await setDoc(doc(db, 'asset_configs', ticker), { enabled: true, disabledReason: '' }, { merge: true });
+      const baseIfMissing = !cp.exists() || !(cp.data() as any)?.sessions
+        ? buildBrowserWatchAssetConfig(ticker, 'watch: inicializado al activar', 'panel_activate')
+        : {};
+      await setDoc(doc(db, 'asset_configs', ticker), {
+        ...baseIfMissing,
+        enabled: true,
+        disabledReason: '',
+        updatedAt: new Date().toISOString(),
+        updatedBy: 'panel_activate',
+      }, { merge: true });
       // 🚀 Promover a active_tickers para que el optimizador semanal lo procese
       try {
         const atRef = doc(db, 'optimization_config', 'active_tickers');
@@ -195,9 +219,15 @@ export default function AssetHealthPanel() {
 
   const activateByPaper = async (ticker: string) => {
     try {
+      if (isWatchOnlyNonOperableTicker(ticker)) {
+        toast(`❌ ${ticker} está restringido a modo WATCH (sin operar por regla operativa).`, 'error');
+        return;
+      }
       // Releer evidencia al pulsar: el ciclo semanal puede haberla cambiado.
-      const [rp, pp] = await Promise.all([
-        getDoc(doc(db, 'roster_proposals', ticker)), getDoc(doc(db, 'paper_trades', ticker)),
+      const [rp, pp, cp] = await Promise.all([
+        getDoc(doc(db, 'roster_proposals', ticker)),
+        getDoc(doc(db, 'paper_trades', ticker)),
+        getDoc(doc(db, 'asset_configs', ticker)),
       ]);
       const roster = rp.data() as any;
       const paper = pp.data() as any;
@@ -210,7 +240,16 @@ export default function AssetHealthPanel() {
       const exp = paper?.expectancy != null ? Number(paper.expectancy) : 0;
       const message = `🧪 Activar ${ticker} por evidencia paper.\n\n${n} cierres simulados · WR ${(wr * 100).toFixed(0)}% · ${exp >= 0 ? '+' : ''}${exp.toFixed(2)}R/tr.\n\nEl candidato está certificado forward y el paper es positivo. Es una decisión tuya: usa el riesgo configurado (sin aumentarlo) y NO convierte el roster en TRADE.`;
       if (!confirm(message)) return;
-      await setDoc(doc(db, 'asset_configs', ticker), { enabled: true, disabledReason: '' }, { merge: true });
+      const baseIfMissing = !cp.exists() || !(cp.data() as any)?.sessions
+        ? buildBrowserWatchAssetConfig(ticker, 'watch: inicializado al activar por paper', 'panel_activate_paper')
+        : {};
+      await setDoc(doc(db, 'asset_configs', ticker), {
+        ...baseIfMissing,
+        enabled: true,
+        disabledReason: '',
+        updatedAt: new Date().toISOString(),
+        updatedBy: 'panel_activate_paper',
+      }, { merge: true });
       try {
         const atRef = doc(db, 'optimization_config', 'active_tickers');
         const atSnap = await getDoc(atRef);

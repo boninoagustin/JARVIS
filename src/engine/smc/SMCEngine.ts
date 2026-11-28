@@ -169,6 +169,63 @@ export class SMCEngine {
     }
 
     /**
+     * Recarga en caliente del preset SMC preservando zonas vivas (OBs/Breakers/FVGs),
+     * tendencia actual, ATR/VWAP/ZScore y vela previa. Solo reconstruye sub-motores
+     * de ventana deslizante (`pivots`, `rsi`, `rsiPivotEngine`) si cambió su longitud.
+     */
+    public reloadPresetHot(preset: SMCPreset | string): { changed: boolean; rebuiltCalculators: string[] } {
+        const nextPreset = typeof preset === 'string' ? getPreset(preset) : structuredClone(preset);
+        const nextPolicy = resolveSignalPolicy(nextPreset);
+        if (this.signalPolicy.experimental || nextPolicy.experimental) {
+            const beforeJson = JSON.stringify(this.preset);
+            const probe = new SMCEngine(nextPreset, this.period);
+            if (beforeJson === JSON.stringify(probe.getEffectivePreset())) {
+                return { changed: false, rebuiltCalculators: [] };
+            }
+            this.setPreset(nextPreset);
+            return { changed: true, rebuiltCalculators: ['experimental_full_rebuild'] };
+        }
+
+        const prevSnapshot = JSON.stringify(this.preset);
+        const prevStrBars = this.strBars;
+        const prevRsiLen = this.preset.rsi_len ?? 14;
+        const prevDivLen = this.preset.div_pivot_len || 5;
+
+        const candidate = structuredClone(nextPreset);
+        // Derivar gates sobre copia temporal usando la misma regla de deriveGates()
+        const prevPresetBackup = this.preset;
+        this.preset = candidate;
+        this.deriveGates();
+        const nextSnapshot = JSON.stringify(this.preset);
+        if (prevSnapshot === nextSnapshot) {
+            this.preset = prevPresetBackup;
+            return { changed: false, rebuiltCalculators: [] };
+        }
+
+        this.signalPolicy = nextPolicy;
+        this.updateStrBars(this.period, this.preset);
+        const rebuilt: string[] = [];
+        const pivotOptions = this.signalPolicy.plateauPivots ? { allowRightTies: true } : {};
+
+        if (this.strBars !== prevStrBars) {
+            this.pivots = new PivotEngine(this.strBars, this.strBars, pivotOptions);
+            rebuilt.push(`pivots(${prevStrBars}->${this.strBars})`);
+        }
+        const nextRsiLen = this.preset.rsi_len ?? 14;
+        if (nextRsiLen !== prevRsiLen) {
+            this.rsi = new RSICalculator(nextRsiLen);
+            this.rsiByTimestamp.clear();
+            rebuilt.push(`rsi(${prevRsiLen}->${nextRsiLen})`);
+        }
+        const nextDivLen = this.preset.div_pivot_len || 5;
+        if (nextDivLen !== prevDivLen) {
+            this.rsiPivotEngine = new PivotEngine(nextDivLen, nextDivLen, pivotOptions);
+            rebuilt.push(`rsiPivots(${prevDivLen}->${nextDivLen})`);
+        }
+        return { changed: true, rebuiltCalculators: rebuilt };
+    }
+
+    /**
      * 🆕 Paridad Pine: deriva los gates anti-whipsaw del motor de estructura a partir
      * del risk_level del preset y del timeframe del engine. El Pine original los
      * auto-deriva (auto_1h/auto_4h/auto_D + risk_lvl); al migrar a TS se perdieron y

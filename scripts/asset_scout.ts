@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { atomicWriteFileSync } from './history_lock.js';
+import { ensureWatchAssetConfigDoc } from '../src/engine/AssetConfigGovernance.js';
 
 const REPO = '/opt/JARVIS';
 
@@ -206,12 +207,25 @@ async function main() {
                 console.log(`⏸ Auto-promoción diferida (${rosterGate.reason}): ${passes.join(', ')}`);
             } else {
                 try {
+                    // 🛡️ Gobernanza (Punto 3): jamás promover un activo a active_tickers sin antes
+                    // garantizar su documento asset_configs/{ticker} válido en modo WATCH (enabled=false).
+                    const nowIso = new Date().toISOString();
+                    for (const tk of passes) {
+                        const ensured = await ensureWatchAssetConfigDoc(db, tk, {
+                            source: 'asset_scout_auto_promo',
+                            reason: 'watch: promovido por asset_scout (en evaluación, sin operar)',
+                            nowIso,
+                        });
+                        if (ensured.created || ensured.upgradedSkeleton) {
+                            console.log(`  🛡 asset_configs/${tk} ${ensured.created ? 'creado en WATCH' : 'esqueleto reparado en WATCH'} (enabled=false)`);
+                        }
+                    }
                     const atRef = db.collection('optimization_config').doc('active_tickers');
                     const freshSnap = await atRef.get();
                     const cur: string[] = freshSnap.exists && Array.isArray(freshSnap.data()?.tickers) ? freshSnap.data()!.tickers : [];
                     const merged = [...new Set([...cur, ...passes])];
-                    await atRef.set({ tickers: merged, updatedAt: new Date().toISOString(), source: 'asset_scout_auto_promo' }, { merge: true });
-                    console.log(`🚀 Auto-promoción PASS → active_tickers: ${passes.join(', ')} (${merged.length} total)`);
+                    await atRef.set({ tickers: merged, updatedAt: nowIso, source: 'asset_scout_auto_promo' }, { merge: true });
+                    console.log(`🚀 Auto-promoción PASS → active_tickers: ${passes.join(', ')} (${merged.length} total, todos con asset_configs WATCH)`);
                 } catch (e: any) {
                     console.error(`⚠️ Auto-promoción falló (no bloquea el reporte): ${String(e?.message || e).slice(0, 150)}`);
                 }

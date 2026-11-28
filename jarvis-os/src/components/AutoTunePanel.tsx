@@ -84,17 +84,30 @@ export default function AutoTunePanel() {
           const existingSession = currentSessions[session] || {};
           const sessionUpdate: any = {};
           
-          if (data.limits?.buyLosses?.newLimit !== undefined) sessionUpdate.maxBuyLosses = data.limits.buyLosses.newLimit;
-          if (data.limits?.sellLosses?.newLimit !== undefined) sessionUpdate.maxSellLosses = data.limits.sellLosses.newLimit;
+          if (data.limits?.buyLosses?.newLimit !== undefined) {
+            const lim = Number(data.limits.buyLosses.newLimit);
+            if (!Number.isFinite(lim) || lim < 0) throw new Error(`maxBuyLosses inválido en ${session}`);
+            sessionUpdate.maxBuyLosses = lim;
+          }
+          if (data.limits?.sellLosses?.newLimit !== undefined) {
+            const lim = Number(data.limits.sellLosses.newLimit);
+            if (!Number.isFinite(lim) || lim < 0) throw new Error(`maxSellLosses inválido en ${session}`);
+            sessionUpdate.maxSellLosses = lim;
+          }
           
           if (data.triggers) {
              for (const [trigger, triggerData] of Object.entries(data.triggers)) {
+                 const buyScore = Number(triggerData.buy.new.score);
+                 const sellScore = Number(triggerData.sell.new.score);
+                 if (!Number.isFinite(buyScore) || buyScore < 0 || !Number.isFinite(sellScore) || sellScore < 0) {
+                     throw new Error(`minScore inválido en ${session}/${trigger}`);
+                 }
                  // Preservar campos existentes del trigger (enabled, entryPercent, minScore legacy)
                  const existingTrigger = existingSession[trigger] || {};
                  sessionUpdate[trigger] = {
                      ...existingTrigger,
-                     minScoreBuy: triggerData.buy.new.score,
-                     minScoreSell: triggerData.sell.new.score
+                     minScoreBuy: buyScore,
+                     minScoreSell: sellScore
                  };
              }
           }

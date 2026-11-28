@@ -30,6 +30,7 @@ import { isHealthFresh } from './health_freshness_core.js';
 import { paperReadiness } from './paper_readiness.js';
 import { buildLiveSample, describeLiveSample } from './live_sample_core.js';
 import { getAdrPrice } from '../../src/engine/tp2Cap.js';
+import { buildCanonicalWatchAssetConfig, isSkeletonAssetConfig, isWatchOnlyTicker, validateGovernedAssetConfig } from '../../src/engine/AssetConfigGovernance.js';
 
 const REPO = '/opt/JARVIS';
 const WRITE = process.argv.includes('--write') || process.argv.includes('--apply');
@@ -155,6 +156,7 @@ for (const doc of health.docs) {
 const clusterCount: Record<string, number> = {};
 let tradeCount = 0;
 for (const r of rows) {
+  if (isWatchOnlyTicker(r.ticker)) continue; // Invariante operativa: USDCAD nunca pasa a TRADE
   const ov = (cfgMap.get(r.ticker) || {}).rosterOverride;
   if (ov?.verdict === 'TRADE' && r.enabled) {
     r.verdict = 'TRADE';
@@ -168,7 +170,7 @@ for (const r of rows) {
 if (staleHealth.length) console.log(`⚫ SIN_DATOS por health stale (>8 días): ${staleHealth.length} activo(s) · ${staleHealth.join(', ')}`);
 
 // TRADE: mejores por cluster
-const candidates = rows.filter((r) => r.verdict !== 'TRADE' && r.mu >= MIN_MU_TRADE && r.n >= MIN_N && r.feasible)
+const candidates = rows.filter((r) => r.verdict !== 'TRADE' && !isWatchOnlyTicker(r.ticker) && r.mu >= MIN_MU_TRADE && r.n >= MIN_N && r.feasible)
   .sort((a, b) => b.score - a.score);
 for (const r of candidates) {
   if (tradeCount >= MAX_TRADE) break;
@@ -181,6 +183,11 @@ for (const r of candidates) {
 // WATCH / OFF
 for (const r of rows) {
   if (r.verdict === 'TRADE') continue;
+  if (isWatchOnlyTicker(r.ticker)) {
+    r.verdict = 'WATCH';
+    r.reason = `watch: reservado para optimizar sin operar (${r.mu.toFixed(3)} R/tr, n=${r.n})`;
+    continue;
+  }
   if (!r.feasible) { r.verdict = 'OFF'; r.reason = `lote mínimo exige ~${r.minFeasible?.toFixed(2)}% (>3%) — inoperable`; continue; }
   if (shutMap.get(r.ticker)?.verdict === 'PROPONER_APAGADO') { r.verdict = 'OFF'; r.reason = 'shutdown_proposal: PROPONER_APAGADO'; continue; }
   // 05-nov-2026 (criterio de Bon): con historia vieja "sucia" no se abandona por poco.
@@ -256,19 +263,28 @@ if (WRITE) {
 if (APPLY) {
   const at = new Date().toISOString();
   // WATCH: marcar como aparcado (reversible). NUNCA toca enabled de un activo operando.
+  // Si el activo no tenía doc en asset_configs o era un esqueleto sin sessions, crea el WATCH completo validado.
   for (const r of RO.WATCH) {
-    if (r.enabled) continue; // si está operando, no lo degradamos automáticamente
-    const cur = (await db.collection('asset_configs').doc(r.ticker).get()).data() || {};
-    const prevReason = String(cur.disabledReason || '').trim();
-    // Preservar el motivo previo (decisión del operador, allocator, etc.) y marcarlo como watch.
+    if (r.enabled && !isWatchOnlyTicker(r.ticker)) continue; // si está operando, no lo degradamos automáticamente
+    const docSnap = await db.collection('asset_configs').doc(r.ticker).get();
+    const cur = docSnap.exists ? (docSnap.data() || {}) : null;
+    const prevReason = String(cur?.disabledReason || '').trim();
     const reason = /^watch:/i.test(prevReason)
       ? prevReason
       : prevReason
         ? `watch: ${prevReason} · ${r.mu.toFixed(3)} R/tr (n=${r.n})`
         : `watch: en evaluación — ${r.mu.toFixed(3)} R/tr (n=${r.n}), vivo ${r.liveN} trades`;
-    await db.collection('asset_configs').doc(r.ticker).set({
-      enabled: false, disabledReason: reason, updatedAt: at, updatedBy: 'roster_proposal',
-    }, { merge: true });
+    if (!cur || isSkeletonAssetConfig(cur)) {
+      const fullWatch = buildCanonicalWatchAssetConfig(r.ticker, { reason, source: 'roster_proposal', nowIso: at });
+      const merged = cur ? { ...fullWatch, ...cur, enabled: false, disabledReason: reason, sessions: fullWatch.sessions, updatedAt: at, updatedBy: 'roster_proposal' } : fullWatch;
+      const checked = validateGovernedAssetConfig(r.ticker, merged);
+      if (!checked.ok) throw new Error(`roster_proposal WATCH inválido para ${r.ticker}: ${checked.reason}`);
+      await db.collection('asset_configs').doc(r.ticker).set(checked.data);
+    } else {
+      await db.collection('asset_configs').doc(r.ticker).set({
+        enabled: false, disabledReason: reason, updatedAt: at, updatedBy: 'roster_proposal',
+      }, { merge: true });
+    }
   }
   // active_tickers = TRADE ∪ WATCH ∪ (los que ya operan). Los OFF-apagados salen del ciclo;
   // un activo ON que la propuesta no elegiría sigue optimizándose mientras se decida apagarlo.

@@ -25,6 +25,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import admin from 'firebase-admin';
 import { applyProposalToSessions } from './mcl_proposal_core.js';
+import { validateGovernedAssetConfig } from '../../src/engine/AssetConfigGovernance.js';
 
 const REPO = '/opt/JARVIS';
 const OPT_OUT = path.join(REPO, 'scripts/periodic_opt/opt_out');
@@ -98,13 +99,30 @@ if (APPLY) {
         const atMs = Date.parse(String(prop.generatedAt || ''));
         if (!Number.isFinite(atMs) || Date.now() - atMs > MAX_AGE_MS) throw new Error(`propuesta vieja (${prop.generatedAt})`);
         const ref = db.collection('asset_configs').doc(doc.id);
-        const cfgSnap = await tx.get(ref);
+        const autoStateRef = db.collection('optimization_config').doc('auto_state');
+        const [cfgSnap, openTradesSnap, autoSnap] = await Promise.all([
+          tx.get(ref),
+          tx.get(db.collection('active_trades').where('ticker', '==', doc.id).limit(1)),
+          tx.get(autoStateRef),
+        ]);
         if (!cfgSnap.exists) throw new Error('activo inexistente');
+        if (!openTradesSnap.empty) throw new Error('hay operaciones abiertas en active_trades; se difiere hasta cerrar');
+        const autoApplied = (autoSnap.data() as any)?.applied?.[doc.id];
+        if (autoApplied?.confirmation_pending === true) {
+          throw new Error('despliegue semanal con confirmación pendiente en auto_state');
+        }
         const cfg = cfgSnap.data() || {};
         const res = applyProposalToSessions(cfg.sessions, prop.diffs);
         if (!res.ok) throw new Error(res.conflict);
-        tx.update(ref, { sessions: res.sessions });
-        tx.update(doc.ref, { applied: true, appliedAt: new Date().toISOString(), appliedProposalId: expectedId });
+        const nowIso = new Date().toISOString();
+        const candidateDoc = { ...cfg, sessions: res.sessions, updatedAt: nowIso, updatedBy: 'mcl_sync' };
+        const validated = validateGovernedAssetConfig(doc.id, candidateDoc, {
+          current: cfg,
+          preserveOperatorControls: true,
+        });
+        if (!validated.ok) throw new Error(`validación de gobernanza falló: ${validated.reason}`);
+        tx.update(ref, { sessions: validated.data.sessions, updatedAt: nowIso, updatedBy: 'mcl_sync' });
+        tx.update(doc.ref, { applied: true, appliedAt: nowIso, appliedProposalId: expectedId });
       });
       applied++;
       console.log(`  ✅ ${doc.id}: ${(doc.data() as any).diffs.map((x: any) => `${x.session}.${x.field} ${x.current}→${x.proposed}`).join(', ')}`);
