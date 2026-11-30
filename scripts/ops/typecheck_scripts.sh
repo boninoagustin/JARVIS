@@ -23,10 +23,12 @@ scripts/tests/test_live_vs_backtest_parity.ts
 scripts/tests/test_p2_ctrader_propfirm_audit.ts
 scripts/tests/test_p3_governance_and_presets.ts
 scripts/tests/test_a_operational_fixes.ts
+scripts/tests/test_p4_history_backfill.ts
 src/engine/PropFirmGuard.ts
 src/engine/AssetConfigGovernance.ts
 src/services/ctrader_readonly_client.ts
 scripts/ops/sync_orphan_watch_configs.ts
+scripts/ops/backfill_history_uniform.ts
 scripts/periodic_opt/get_detection_roster.ts
 scripts/history_lock.ts
 scripts/fetch_history.ts
