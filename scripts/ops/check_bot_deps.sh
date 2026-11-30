@@ -10,20 +10,22 @@
 # No bloquea: el ciclo lo corre con prefijo '-' y queda en el journal.
 # A mano: bash scripts/ops/check_bot_deps.sh
 set -u
-cd /opt/JARVIS || exit 1
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$REPO_ROOT" || exit 1
 FAIL=0
 
-python3 - <<'PY'
-import re, pathlib, sys
-ROOT = pathlib.Path('/opt/JARVIS')
+REPO_ROOT="$REPO_ROOT" python3 - <<'PY'
+import os, re, pathlib, sys
+ROOT = pathlib.Path(os.environ['REPO_ROOT'])
 
-# Scripts que ejecuta el ciclo semanal (systemd + run_weekly.py). Los mantenés acá para que
-# un borrado futuro de cualquiera de ellos —o de algo que importan— quede señalado.
+# Scripts que ejecuta el ciclo semanal (systemd + run_weekly.py) y herramientas operativas.
+# Los mantenés acá para que un borrado futuro de cualquiera de ellos —o de algo que importan— quede señalado.
 ENTRY = """
 scripts/periodic_opt/update_adr_guarded.ts
 scripts/periodic_opt/run_weekly.py
 scripts/periodic_opt/eval_production.ts
 scripts/periodic_opt/get_active_tickers.ts
+scripts/periodic_opt/get_detection_roster.ts
 scripts/periodic_opt/sizing_weekly_proposal.ts
 scripts/periodic_opt/loser_triggers_proposal.ts
 scripts/periodic_opt/apply_weekly.ts
@@ -67,6 +69,10 @@ scripts/ops/risk_allocator.ts
 scripts/ops/roster_proposal.ts
 scripts/ops/shutdown_proposal.ts
 scripts/ops/weekly_digest.ts
+scripts/ops/sync_orphan_watch_configs.ts
+scripts/ops/backfill_history_uniform.ts
+scripts/ops/optimize_ticker.sh
+scripts/ops/daily_git_autobackup.sh
 scripts/asset_scout.ts
 """.strip().splitlines()
 

@@ -13,12 +13,12 @@
 import fs from 'node:fs';
 import { execSync } from 'node:child_process';
 import adminModule from 'firebase-admin';
-const admin = adminModule.default ?? adminModule;
+const admin: any = (adminModule as any).default ?? adminModule;
 import { SMCEngine } from '../src/engine/smc/SMCEngine.js';
 import { closedVerifiedSample, candidateEnabled } from './ops/real_candidate_sample.js';
 
-type ItemStatus = 'PASS' | 'WARN' | 'FAIL';
-interface Item { check: string; status: ItemStatus; detail: string }
+export type ItemStatus = 'PASS' | 'WARN' | 'FAIL';
+export interface Item { check: string; status: ItemStatus; detail: string }
 interface Report { timestamp: number; status: 'OK' | 'FAIL'; items: Item[] }
 
 const items: Item[] = [];
@@ -26,12 +26,43 @@ const log = (check: string, status: ItemStatus, detail: string) => items.push({ 
 
 // ── Firestore ────────────────────────────────────────────────────────────────
 let db: any = null;
-try {
-  const sa = JSON.parse(fs.readFileSync('/opt/JARVIS/firebase-key.json', 'utf8'));
-  if (admin.apps.length === 0) admin.initializeApp({ credential: admin.credential.cert(sa) });
-  db = admin.firestore();
-} catch (e: any) {
-  log('firestore', 'FAIL', `No se pudo inicializar Firestore: ${e.message}`);
+function initFirestore() {
+  try {
+    const sa = JSON.parse(fs.readFileSync('/opt/JARVIS/firebase-key.json', 'utf8'));
+    if (admin.apps.length === 0) admin.initializeApp({ credential: admin.credential.cert(sa) });
+    db = admin.firestore();
+  } catch (e: any) {
+    log('firestore', 'FAIL', `No se pudo inicializar Firestore: ${e.message}`);
+  }
+}
+
+export function evaluateKronosHealthPayload(body: any): Item {
+  if (!body || body.status !== 'online') {
+    return {
+      check: 'kronos_api',
+      status: 'FAIL',
+      detail: `KRONOS_API no reporta status=online (${JSON.stringify(body ?? null).slice(0, 120)})`,
+    };
+  }
+  if (body.code_in_sync === false) {
+    return {
+      check: 'kronos_api',
+      status: 'WARN',
+      detail: `KRONOS_API online pero código en RAM desactualizado (ram=${body.boot_main_sha256 ?? '?'} vs disco=${body.disk_main_sha256 ?? '?'}, boot=${body.started_at ?? '?'}) — ejecutar pm2 restart KRONOS_API`,
+    };
+  }
+  if (typeof body.code_in_sync !== 'boolean') {
+    return {
+      check: 'kronos_api',
+      status: 'WARN',
+      detail: 'KRONOS_API online sin telemetría code_in_sync en /health (proceso pre-auditoría en RAM) — ejecutar pm2 restart KRONOS_API',
+    };
+  }
+  return {
+    check: 'kronos_api',
+    status: 'PASS',
+    detail: `KRONOS_API online y sincronizado con disco (sha=${body.disk_main_sha256 ?? '?'}, head=${body.boot_git_head ?? '?'}, boot=${body.started_at ?? '?'})`,
+  };
 }
 
 // ── 1. Gates SMC activos (la rotura original) ────────────────────────────────
@@ -159,7 +190,7 @@ async function checkConfigs() {
   try {
     const snap = await db.collection('asset_configs').get();
     const cfgs: Record<string, any> = {};
-    snap.docs.forEach(d => { cfgs[d.id] = d.data(); });
+    snap.docs.forEach((d: any) => { cfgs[d.id] = d.data(); });
 
     const problems: string[] = [];
     // JP225 sigue on (decisión vigente)
@@ -312,11 +343,30 @@ async function checkRealCandidates() {
   }
 }
 
+// ── 3b. KRONOS_API saludable y sincronizado RAM vs disco ─────────────────────
+async function checkKronosApi() {
+  const url = process.env.KRONOS_HEALTH_URL || 'http://127.0.0.1:8000/health';
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) {
+      log('kronos_api', 'FAIL', `KRONOS_API HTTP ${res.status} en ${url}`);
+      return;
+    }
+    const body = await res.json();
+    const item = evaluateKronosHealthPayload(body);
+    log(item.check, item.status, item.detail);
+  } catch (e: any) {
+    log('kronos_api', 'FAIL', `KRONOS_API inalcanzable en ${url}: ${e?.message || String(e)}`);
+  }
+}
+
 // ── Main ─────────────────────────────────────────────────────────────────────
 async function main() {
+  initFirestore();
   checkGates();
   checkFlipFlop();
   checkBot();
+  await checkKronosApi();
   await checkWinRate();
   await checkConfigs();
   await checkGhostPositions();
@@ -350,4 +400,7 @@ async function main() {
   process.exit(hasFail ? 2 : 0);
 }
 
-main().catch(e => { console.error(e); process.exit(1); });
+const invokedPath = process.argv[1] || '';
+if (invokedPath.endsWith('/health_check.ts') || invokedPath.endsWith('\\health_check.ts') || invokedPath === 'scripts/health_check.ts') {
+  main().catch(e => { console.error(e); process.exit(1); });
+}

@@ -1,10 +1,13 @@
 import os
 import io
 import json
+import hashlib
+import re
 import subprocess
 import shutil
 import tempfile
 import time
+from pathlib import Path
 import pandas as pd
 from fastapi import FastAPI, HTTPException, UploadFile, File, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -40,6 +43,60 @@ tokenizer = None
 kronos_model = None
 predictor = None
 
+JARVIS_DIR = "/opt/JARVIS"
+_MAIN_FILE_PATH = os.path.abspath(__file__)
+
+
+def _compute_file_sha256(path: str) -> str:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return "missing"
+
+
+def _resolve_git_head(repo_dir: str) -> str:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+_STARTED_AT_ISO = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+_BOOT_MAIN_SHA256 = _compute_file_sha256(_MAIN_FILE_PATH)
+_BOOT_GIT_HEAD = _resolve_git_head(JARVIS_DIR)
+
+
+def build_health_payload(
+    main_file_path: Optional[str] = None,
+    boot_sha: Optional[str] = None,
+) -> dict:
+    target_path = main_file_path or _MAIN_FILE_PATH
+    loaded_sha = boot_sha if boot_sha is not None else _BOOT_MAIN_SHA256
+    disk_sha = _compute_file_sha256(target_path)
+    return {
+        "status": "online",
+        "model_loaded": predictor is not None,
+        "device": str(next(kronos_model.parameters()).device) if kronos_model is not None else "N/A",
+        "started_at": _STARTED_AT_ISO,
+        "boot_git_head": _BOOT_GIT_HEAD,
+        "boot_main_sha256": loaded_sha[:12],
+        "disk_main_sha256": disk_sha[:12],
+        "code_in_sync": loaded_sha != "missing" and loaded_sha == disk_sha,
+    }
+
 class KlineData(BaseModel):
     timestamp: str # Or int
     open: float
@@ -65,11 +122,7 @@ async def startup_event():
 
 @app.get("/health")
 async def health():
-    return {
-        "status": "online",
-        "model_loaded": predictor is not None,
-        "device": str(next(kronos_model.parameters()).device) if kronos_model is not None else "N/A"
-    }
+    return build_health_payload()
 
 @app.post("/predict")
 async def predict(req: PredictRequest):
@@ -176,7 +229,14 @@ async def predict(req: PredictRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-JARVIS_DIR = "/opt/JARVIS"
+_TICKER_RE = re.compile(r"^[A-Z0-9]{1,24}$")
+
+
+def _validate_ticker(raw_ticker: str) -> str:
+    cleaned = (raw_ticker or "").upper().strip()
+    if not _TICKER_RE.fullmatch(cleaned):
+        raise HTTPException(status_code=400, detail="Ticker inválido")
+    return cleaned
 
 
 @app.post("/api/backtest/export-csv")
@@ -187,6 +247,7 @@ async def backtest_export_csv(ticker: str, tfs: str = "M5,M15,H1,H4,D1"):
     antes del hyperopt. Restaurado del commit anterior a f71d6c2 (que lo borró como parte
     de 'eliminar backtesting manual', sin notar que el BOT depende de esta ruta).
     """
+    ticker = _validate_ticker(ticker)
     script = os.path.join(JARVIS_DIR, "scripts", "export_smc_csv.ts")
     if not os.path.exists(script):
         raise HTTPException(status_code=500, detail="Script export_smc_csv.ts no encontrado")
@@ -250,14 +311,16 @@ async def detection_health_all():
     script = os.path.join(JARVIS_DIR, "scripts", "periodic_opt", "run_detection_health.sh")
     if not os.path.exists(script):
         raise HTTPException(status_code=500, detail="run_detection_health.sh no encontrado")
+    log_path = os.path.join("/tmp", "detection_health_all.log")
     try:
-        subprocess.Popen(
-            ["/bin/bash", script],
-            cwd=JARVIS_DIR, env=_detection_env(),
-            stdout=open(os.path.join("/tmp", "detection_health_all.log"), "a"),
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        with open(log_path, "a") as log_fh:
+            subprocess.Popen(
+                ["/bin/bash", script],
+                cwd=JARVIS_DIR, env=_detection_env(),
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         return {"status": "started", "detail": "Evaluación de salud lanzada en background (ver /tmp/detection_health_all.log)"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"No se pudo lanzar: {e}")
@@ -267,21 +330,26 @@ async def detection_health_all():
 async def detection_optimize(ticker: str):
     """Optimizador de detección A DEMANDA para un activo: búsqueda (60 trials) + validación OOS
     + aplicación si supera la regla conservadora, y refresca su detection_health. Background."""
-    ticker = ticker.upper().strip()
-    if not ticker or not ticker.replace("_", "").isalnum():
-        raise HTTPException(status_code=400, detail="Ticker inválido")
+    ticker = _validate_ticker(ticker)
     hist_dir = os.path.join(JARVIS_DIR, "logs", ticker.lower(), "history")
     if not os.path.isdir(hist_dir):
         raise HTTPException(status_code=404, detail=f"Sin historia para {ticker}")
+
+    script = os.path.join(JARVIS_DIR, "scripts", "ops", "optimize_ticker.sh")
+    if not os.path.exists(script):
+        raise HTTPException(status_code=500, detail="optimize_ticker.sh no encontrado")
 
     # Marcar "optimizando" en Firestore vía el propio health doc
     try:
         from firebase_admin import firestore as fa_firestore
         import firebase_admin
-        sa_path = os.path.join(JARVIS_DIR, "service-account.json")
-        if os.path.exists(sa_path) and not firebase_admin._apps:
+        if not firebase_admin._apps:
             from firebase_admin import credentials
-            firebase_admin.initialize_app(credentials.Certificate(sa_path))
+            for key_file in ("service-account.json", "firebase-key.json"):
+                sa_path = os.path.join(JARVIS_DIR, key_file)
+                if os.path.exists(sa_path):
+                    firebase_admin.initialize_app(credentials.Certificate(sa_path))
+                    break
         if firebase_admin._apps:
             db_client = fa_firestore.client()
             db_client.collection("detection_health").document(ticker).set({
@@ -291,17 +359,17 @@ async def detection_optimize(ticker: str):
     except Exception as fe:
         print(f"[KRONOS] Warning marcando status OPTIMIZANDO: {fe}")
 
-    # 03-nov-2026: la lógica vive en scripts/ops/optimize_ticker.sh (NODE_OPTIONS para el
-    # tune, stderr a log, reinicio del bot si aplica y refresco de salud).
-    cmd = f"bash {JARVIS_DIR}/scripts/ops/optimize_ticker.sh {ticker}"
+    # Invocación directa (sin interpolación shell `bash -c`) y cerrando FD en el padre
+    log_path = os.path.join("/tmp", f"detection_opt_{ticker}.log")
     try:
-        subprocess.Popen(
-            ["/bin/bash", "-c", cmd],
-            cwd=JARVIS_DIR, env=_detection_env(),
-            stdout=open(os.path.join("/tmp", f"detection_opt_{ticker}.log"), "a"),
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        with open(log_path, "a") as log_fh:
+            subprocess.Popen(
+                ["/bin/bash", script, ticker],
+                cwd=JARVIS_DIR, env=_detection_env(),
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         return {"status": "started", "ticker": ticker,
                 "detail": f"Optimización de {ticker} lanzada (~10-15 min). Ver /tmp/detection_opt_{ticker}.log"}
     except Exception as e:
@@ -311,9 +379,7 @@ async def detection_optimize(ticker: str):
 # ML calibration is bounded, serialized, read-only except isolated candidates.
 # This installation has no dashboard login. Same-origin/custom-header CSRF guard
 # follows its trusted-dashboard deployment; this is NOT user authentication.
-import re
 import threading
-from pathlib import Path
 
 _ML_LOCK = threading.Lock()
 _ML_PROCESS = None
