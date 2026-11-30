@@ -19,7 +19,13 @@ if [ -n "$BOTPID" ]; then
     && echo "oom_score_adj de JARVIS ($BOTPID): -1000 (protegido del OOM killer)"
 fi
 
-ROSTER="${DETECTION_ROSTER:-AUDCAD AUDJPY EUROPE50 FRA40 JP225 NL25 USDJPY USOIL XAUUSD EURUSD GBPUSD GBPJPY NZDUSD GBPAUD}"
+FALLBACK_ROSTER="EURUSD FRA40 GBPAUD GBPJPY ITALY40 JP225 NZDUSD XAGUSD AUDCAD AUDJPY EUROPE50 GBPUSD NL25 USDJPY USOIL XAUUSD"
+if [ -n "${DETECTION_ROSTER:-}" ]; then
+  ROSTER="$DETECTION_ROSTER"
+else
+  DYN_ROSTER=$(npx tsx scripts/periodic_opt/get_detection_roster.ts --max "${DETECTION_MAX_TICKERS:-18}" 2>/dev/null | tr '\n' ' ' | xargs || true)
+  ROSTER="${DYN_ROSTER:-$FALLBACK_ROSTER}"
+fi
 TRIALS="${DETECTION_TRIALS:-80}"
 APPLIED=0
 FAILED=0
@@ -37,6 +43,8 @@ KEEP='^(=== |Cargadas:|TUNE [A-Z0-9]+:|CANDIDATO|ACTUAL|Δ|DECISI|TUNE_RESULT|HE
 # Retención: 30 días de resúmenes y limpieza de los logs gigantes heredados de /tmp.
 find "$LOG_DIR" -maxdepth 1 -name 'detection_tune_*.log' -mtime +30 -delete 2>/dev/null
 find /tmp -maxdepth 1 -name 'detection_tune_*.log' -mtime +1 -delete 2>/dev/null
+
+echo "=== $(date +%H:%M:%S) ROSTER DETECCIÓN ($(echo "$ROSTER" | wc -w) activos): $ROSTER ===" >> "$SUMMARY"
 
 for t in $ROSTER; do
   echo "=== $(date +%H:%M:%S) TUNE $t ===" >> "$SUMMARY"

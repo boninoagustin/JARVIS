@@ -68,9 +68,9 @@ class TemporalDatasetTests(unittest.TestCase):
 
 def fixture_dataset():
     raw = {"train": [], "validation": []}
-    for partition, start, count in [("train", 100, 40), ("validation", 200, 24)]:
+    for partition, start, count in [("train", 100, 50), ("validation", 200, 24)]:
         for i in range(count):
-            raw[partition].append(trade(start+i*2, start+i*2+1,
+            raw[partition].append(trade(start+i, start+i+1,
                                         "WIN" if i % 2 else "LOSS", 1.0 if i % 2 else -1.0))
     return trainer.prepare_temporal_dataset(raw, MANIFEST, "EURUSD")
 
@@ -181,9 +181,9 @@ class TrainingTests(unittest.TestCase):
             self.assertLess(paired["old"]["accuracy"], paired["new"]["accuracy"])
             self.assertTrue(paired["eligible"])
             self.assertEqual(paired["old_provenance"], "legacy_unverified")
-            self.assertEqual(meta["train_samples"], 40)
+            self.assertEqual(meta["train_samples"], 50)
             self.assertEqual(meta["train_end_ms"], 200)
-            self.assertEqual(meta["max_label_closed_at_ms"]["train"], 179)
+            self.assertEqual(meta["max_label_closed_at_ms"]["train"], 150)
             self.assertGreater(meta["available_at_ms"], meta["train_end_ms"])
             self.assertTrue(meta["trained_at"].endswith("Z"))
             self.assertFalse(meta["test_independence_verified"])

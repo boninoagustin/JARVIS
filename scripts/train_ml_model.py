@@ -325,7 +325,8 @@ def train_candidate(data: dict, output_path: Path, ticker: str, old_model: dict 
                 tree["base_weights"][node] = tree["split_conditions"][node]
     new_probability = predict_export(export, X_val)
     native = model.get_booster().predict(xgb.DMatrix(X_val))
-    if not np.allclose(new_probability, native, rtol=1e-6, atol=1e-7):
+    # Booster sums 100 trees in float32 (eps≈1.19e-7), while JS/Python runtime sums in float64 (~2-3 ULPs ≈ 2.5e-7).
+    if not np.allclose(new_probability, native, rtol=1e-5, atol=1e-6):
         raise ProtocolError("candidate native XGBoost/runtime inference mismatch")
     new_metrics = classification_metrics(y_val, new_probability, threshold)
     old_metrics = None

@@ -100,8 +100,8 @@ class FreshnessIntegrationTests(unittest.TestCase):
             manifest = root / "manifest.json"
             manifest.write_text(json.dumps(MANIFEST))
             raw = {"provenance": "declared_synthetic_fixture"}
-            for partition, start, count in [("train", 100, 40), ("validation", 200, 24)]:
-                raw[partition] = [trade(start+i*2, start+i*2+1, "WIN" if i % 2 else "LOSS",
+            for partition, start, count in [("train", 100, 50), ("validation", 200, 24)]:
+                raw[partition] = [trade(start+i, start+i+1, "WIN" if i % 2 else "LOSS",
                                         1 if i % 2 else -1) for i in range(count)]
             snapshot = root / "trades.json"
             snapshot.write_text(json.dumps(raw))
@@ -136,7 +136,7 @@ class FreshnessIntegrationTests(unittest.TestCase):
                 self.assertEqual(weekly.main(args), 0)
             promoted = active.read_bytes()
             self.assertNotEqual(promoted, before)
-            self.assertEqual(json.loads(promoted)["meta"]["freshness"]["new_trades"], 64)
+            self.assertEqual(json.loads(promoted)["meta"]["freshness"]["new_trades"], 74)
             self.assertFalse(json.loads(promoted)["meta"]["freshness"]["forced"])
             # Re-reading identical bytes is not new data, even at minimum zero.
             args[args.index("15")] = "0"

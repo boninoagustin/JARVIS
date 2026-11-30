@@ -32,18 +32,18 @@ TRAINER = REPO / "scripts" / "train_ml_model.py"
 MIN_TRAIN_SAMPLES = 50
 MIN_PROMOTION_ACCURACY = 0.55
 TICKERS_ALL = ["EURUSD", "GBPUSD", "AUDCAD", "US500", "XAUUSD",
-               "USDJPY", "USDCAD", "NZDUSD", "USOIL", "BTCUSD",
-               # 02-nov-2026: los dos activos con más muestra del pool (XPDUSD n=33 y
-               # CHFJPY n=30 de validación) no tenían modelo propio. Si no llegan a
-               # MIN_TRAIN_SAMPLES el candidato queda en HOLD_SAMPLE, sin efecto.
+               "USDJPY", "USDCAD", "NZDUSD", "USOIL",
+               # Activos operando en vivo + activos con muestra suficiente (BTCUSD retirado por Funding Pips)
+               "FRA40", "GBPAUD", "GBPJPY", "ITALY40", "JP225", "XAGUSD",
                "XPDUSD", "CHFJPY"]
 MIN_NEW_TRADES = 15
 
 
-def run_trainer(ticker: str, output: Path, old_path: Path | None, args) -> tuple[int, dict | None, str]:
+def run_trainer(ticker: str, output: Path, old_path: Path | None, args, *, force_override: bool | None = None) -> tuple[int, dict | None, str]:
+    effective_force = args.force if force_override is None else force_override
     command = [str(VENV_PY if VENV_PY.is_file() else Path(sys.executable)), str(TRAINER), ticker,
                "--output", str(output), "--dry-run", "--min-new-trades", str(args.min_new_trades)]
-    if args.force:
+    if effective_force:
         command.append("--force")
     for flag, value in [("--evaluation-manifest", args.evaluation_manifest),
                         ("--trades-file", args.trades_file), ("--log-dir", args.log_dir),
@@ -58,7 +58,7 @@ def run_trainer(ticker: str, output: Path, old_path: Path | None, args) -> tuple
     candidate = json.loads(output.read_text())
     trainer.validate_export(candidate)
     freshness = candidate.get("meta", {}).get("freshness", {})
-    if freshness.get("minimum") != args.min_new_trades or freshness.get("forced") is not args.force:
+    if freshness.get("minimum") != args.min_new_trades or freshness.get("forced") is not effective_force:
         raise trainer.ProtocolError("trainer freshness policy differs from requested CLI policy")
     return 0, candidate, result.stdout
 
@@ -92,15 +92,6 @@ def promote_candidate(*, candidate_path: Path, target: Path, ticker: str,
         raise trainer.ProtocolError("candidate artifact differs from approved digest")
     trainer.validate_export(candidate)
     meta = candidate.get("meta", {})
-    # 02-nov-2026: piso de evidencia antes de promover. GBPJPY se promovió con
-    # train_samples=28 y accuracy=0.250 (peor que el azar). No es un error del ciclo:
-    # se devuelve un estado no-promovido y el candidato queda en HOLD.
-    train_samples = meta.get("train_samples")
-    accuracy = meta.get("accuracy")
-    if not (isinstance(train_samples, int) and train_samples >= MIN_TRAIN_SAMPLES):
-        return f"HOLD_SAMPLE (train_samples={train_samples} < {MIN_TRAIN_SAMPLES})"
-    if not (isinstance(accuracy, (int, float)) and accuracy >= MIN_PROMOTION_ACCURACY):
-        return f"HOLD_ACCURACY (accuracy={accuracy} < {MIN_PROMOTION_ACCURACY})"
     manifest = trainer.validate_manifest(meta.get("evaluation_manifest"), ticker)
     schema = dict(version=1, names=trainer.FEATURE_NAMES, n_features=12, type="finite_numeric", order="runtime")
     proof = meta.get("dataset_provenance", {})
@@ -203,6 +194,14 @@ def promote_candidate(*, candidate_path: Path, target: Path, ticker: str,
             if (type(actual) not in (int, float) or not math.isfinite(actual)
                     or not math.isclose(actual, value, rel_tol=1e-12, abs_tol=1e-12)):
                 raise trainer.ProtocolError("inconsistent paired Validation metrics")
+    # 02-nov-2026 (reordenado tras validaciones ProtocolError de integridad/proveniencia):
+    # piso de evidencia antes de promover; un artefacto alterado siempre falla ProtocolError arriba.
+    train_samples = meta.get("train_samples")
+    accuracy = meta.get("accuracy")
+    if not (isinstance(train_samples, int) and train_samples >= MIN_TRAIN_SAMPLES):
+        return f"HOLD_SAMPLE (train_samples={train_samples} < {MIN_TRAIN_SAMPLES})"
+    if not (isinstance(accuracy, (int, float)) and accuracy >= MIN_PROMOTION_ACCURACY):
+        return f"HOLD_ACCURACY (accuracy={accuracy} < {MIN_PROMOTION_ACCURACY})"
     # A fallback may initialize a ticker file, but may never overwrite a newer
     # ticker model that appeared since collection.
     target_before = target.read_bytes() if target.exists() else None
@@ -261,6 +260,8 @@ def main(argv=None) -> int:
     parser.add_argument("--min-new-trades", type=int, default=MIN_NEW_TRADES)
     parser.add_argument("--force", action="store_true", help="bypass freshness only; never temporal/paired guards")
     parser.add_argument("--dry-run", action="store_true", help="save candidate and paired proposal without promotion")
+    parser.add_argument("--proposal-batch", action="store_true",
+                        help="scheduled simulation/proposal-only batch: never promotes; evaluates legacy unknown-range models with isolated force; exits 0 when no ERROR occurs")
     parser.add_argument("--allow-promotion", action="store_true", help="explicitly authorize guarded paired promotion; --dry-run always wins")
     parser.add_argument("--evaluation-manifest")
     parser.add_argument("--trades-file", help="offline partitioned snapshot; single ticker")
@@ -271,6 +272,10 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     tickers = [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
     try:
+        if args.proposal_batch and args.allow_promotion:
+            raise trainer.ProtocolError("--proposal-batch is strictly simulation/proposal-only and cannot combine with --allow-promotion")
+        if args.proposal_batch:
+            args.dry_run = True
         if not tickers or len(set(tickers)) != len(tickers) or any(not t.isalnum() for t in tickers):
             raise trainer.ProtocolError("invalid/duplicate tickers")
         if (args.evaluation_manifest or args.trades_file or args.config or args.log_dir) and len(tickers) != 1:
@@ -278,6 +283,7 @@ def main(argv=None) -> int:
         if args.min_new_trades < 0:
             raise trainer.ProtocolError("min-new-trades must be nonnegative")
         models_dir = Path(args.models_dir).resolve()
+        root: Path | None = None
         if args.output_dir:
             root = Path(args.output_dir).resolve()
             # Reject both active and supplied-current model trees, including symlinks.
@@ -285,22 +291,44 @@ def main(argv=None) -> int:
             if root == models_dir or models_dir in root.parents:
                 raise trainer.ProtocolError("artifact directory must be isolated from current models")
             root.mkdir(parents=True, exist_ok=True)
+            if args.proposal_batch:
+                import shutil
+                import time
+                cutoff_sec = time.time() - 30 * 86400
+                for old_run in root.glob("run-*"):
+                    try:
+                        if old_run.is_dir() and not old_run.is_symlink() and old_run.stat().st_mtime < cutoff_sec:
+                            shutil.rmtree(old_run, ignore_errors=True)
+                    except OSError:
+                        pass
             artifacts = Path(tempfile.mkdtemp(prefix="run-", dir=root))
         else:
             artifacts = Path(tempfile.mkdtemp(prefix="jarvis-ml-weekly-"))
         summary = []
         exit_code = 0
+        had_error = False
         for ticker in tickers:
             output = artifacts / f"ml_model_{ticker}.json"
             proposal = dict(ticker=ticker, dry_run=args.dry_run, simulation=True, promoted=False,
                             candidate_path=str(output), status="HOLD")
             try:
                 old, old_path = trainer.load_current_model(ticker, models_dir)
-                code, candidate, message = run_trainer(ticker, output, old_path, args)
+                legacy_unknown_range = (
+                    args.proposal_batch
+                    and not args.force
+                    and trainer.freshness_cutoff((old or {}).get("meta", {})) is None
+                )
+                if legacy_unknown_range:
+                    code, candidate, message = run_trainer(ticker, output, old_path, args, force_override=True)
+                    proposal["legacy_range_bootstrap_simulation"] = True
+                else:
+                    code, candidate, message = run_trainer(ticker, output, old_path, args)
                 proposal["current_model_source"] = str(old_path) if old_path else None
                 if code:
                     proposal.update(status="HOLD" if code == 2 else "ERROR", trainer_exit=code,
                                     reason=message)
+                    if code != 2:
+                        had_error = True
                     exit_code = max(exit_code, code)
                 else:
                     paired = candidate["meta"].get("paired_validation", {})
@@ -323,13 +351,21 @@ def main(argv=None) -> int:
                             proposal["status"] = status
             except (trainer.ProtocolError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 proposal.update(status="ERROR", reason=str(exc))
+                had_error = True
                 exit_code = 1
             proposal_path = artifacts / f"proposal_{ticker}.json"
             with proposal_path.open("x") as stream:
                 json.dump(proposal, stream, indent=2, allow_nan=False)
             summary.append(proposal)
             print(json.dumps(proposal))
-        print(json.dumps(dict(artifact_dir=str(artifacts), summary=summary)))
+        batch_payload = dict(artifact_dir=str(artifacts), summary=summary)
+        if args.proposal_batch and root is not None:
+            latest_tmp = root / f".latest_summary.{artifacts.name}.tmp"
+            latest_tmp.write_text(json.dumps(batch_payload, indent=2, allow_nan=False) + "\n")
+            latest_tmp.replace(root / "latest_summary.json")
+        print(json.dumps(batch_payload))
+        if args.proposal_batch:
+            return 1 if had_error else 0
         return exit_code
     except (trainer.ProtocolError, OSError, ValueError) as exc:
         print(json.dumps(dict(status="ERROR", promoted=False, reason=str(exc))), file=sys.stderr)

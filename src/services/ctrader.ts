@@ -244,6 +244,7 @@ async function connectWithRetry(): Promise<boolean> {
             
             installTimestampedSpotRequests(client);
             setupCTraderEvents(client);
+            preseedSymbolToTickerFromCatalog(client);
 
             // 🆕 FIX (ago-2026): al (re)conectarse, disparar la reconciliación en caliente para
             // re-adoptar posiciones abiertas sin esperar el ciclo de 10 min. El reconciler tiene
@@ -1628,7 +1629,10 @@ export async function getSymbolInfo(symbol: string | number): Promise<any | null
     try {
         const brokerSymbol = typeof symbol === 'string' ? mapToCTraderSymbol(symbol) : symbol;
         const info = await ctClient.getSymbolInfo(brokerSymbol);
-        const ticker = typeof symbol === 'string' ? symbol.toUpperCase() : symbolToTicker.get(Number(symbol));
+        const ticker = typeof symbol === 'string' ? canonicalTickerForSymbol(symbol) : symbolToTicker.get(Number(symbol));
+        if (info?.symbolId != null && ticker && !symbolToTicker.has(Number(info.symbolId))) {
+            symbolToTicker.set(Number(info.symbolId), ticker);
+        }
         if (ticker && info) registerRolloverSchedule(ticker, { scheduleTimeZone: info.scheduleTimeZone, schedule: info.schedule });
         // Map broker aliases too when callers use a numeric ID or broker name.
         const canonical = info && symbolToTicker.get(Number(info.symbolId));
@@ -2139,7 +2143,11 @@ export async function getOpenPositions(ticker?: string): Promise<any[]> {
             // Antes el filtro comparaba contra campos inexistentes → devolvía todo.
             positions = positions.filter((p: any) => {
                 const symId = p?.tradeData?.symbolId ?? p?.symbolId;
-                const tk = symId == null ? undefined : symbolToTicker.get(Number(symId));
+                let tk = symId == null ? undefined : symbolToTicker.get(Number(symId));
+                if (!tk && symId != null) {
+                    preseedSymbolToTickerFromCatalog(ctClient);
+                    tk = symbolToTicker.get(Number(symId));
+                }
                 if (!tk) throw new Error('Broker positions unavailable: unmapped symbol');
                 return tk.toUpperCase() === want;
             });
@@ -2237,83 +2245,133 @@ export async function closeAllPositions(): Promise<{ closed: number; failed: num
 
 // ─── Symbol Mapping ───
 
-/**
- * Map JARVIS/TradingView ticker names to cTrader symbol names.
- * cTrader symbol names vary by broker, so this may need adjustment.
- */
-function mapToCTraderSymbol(ticker: string): string {
-    const t = ticker.toUpperCase();
-    
-    // Common mappings (Funding Pips cTrader)
-    const map: Record<string, string> = {
-        'EURUSD': 'EURUSD',
-        'GBPUSD': 'GBPUSD',
-        'USDJPY': 'USDJPY',
-        'USDCAD': 'USDCAD',
-        'AUDUSD': 'AUDUSD',
-        'AUDCAD': 'AUDCAD',
-        'NZDUSD': 'NZDUSD',
-        'USDCHF': 'USDCHF',
-        'EURJPY': 'EURJPY',
-        'GBPJPY': 'GBPJPY',
-        'EURGBP': 'EURGBP',
-        'XAUUSD': 'XAUUSD',
-        'USOIL': 'XTIUSD',
-        'BTCUSD': 'BTCUSD',
-        'AUDJPY': 'AUDJPY',
-        'GER40': 'GERMANY 40',
-        'DE40': 'GERMANY 40',
-        'JP225': 'JAPAN 225',
-        'NIKKEI225': 'JAPAN 225',
-        'JAPAN225': 'JAPAN 225',
-        'NIKKEI': 'JAPAN 225',
-        'US100': 'US TECH 100',   // Usuario reporta que su broker lo llama 'US TECH 100'
-        'NAS100': 'US TECH 100',
-        'US30': 'US 30',          // Mapeo corregido a 'US 30'
-        'DOW30': 'US 30',
-        'US500': 'US 500',        // Mapeo corregido a 'US 500'
-        'SPX500': 'US 500',
-        // 🆕 27-sep-2026: universo completo Funding Pips (fuente: scripts/asset_scout.ts UNIVERSE)
-        'USTECH100': 'US TECH 100',
-        'FRA40': 'FRANCE 40',
-        'UK100': 'UK 100',
-        'SPAIN35': 'SPAIN 35',
-        'NL25': 'NETHERLANDS 25',
-        'ITALY40': 'ITALY 40',
-        'EUROPE50': 'EUROPE 50',
-        'AUSTRALIA200': 'AUSTRALIA 200',
-        'XAGUSD': 'XAGUSD',
-        'XPTUSD': 'XPTUSD',
-        'XPDUSD': 'XPDUSD',
-        'XBRUSD': 'XBRUSD',
-        'NATGAS': 'NAT.GAS',
-        'CADJPY': 'CADJPY',
-        'GBPAUD': 'GBPAUD',
-        'AUDNZD': 'AUDNZD',
-        'EURAUD': 'EURAUD',
-        'EURCAD': 'EURCAD',
-        'GBPCAD': 'GBPCAD',
-        'AUDCHF': 'AUDCHF',
-        'GBPNZD': 'GBPNZD',
-        'CADCHF': 'CADCHF',
-        'GBPCHF': 'GBPCHF',
-        'NZDCHF': 'NZDCHF',
-        'NZDCAD': 'NZDCAD',
-        'EURNZD': 'EURNZD',
-        'NZDJPY': 'NZDJPY',
-        'CHFJPY': 'CHFJPY',
-        'EURCHF': 'EURCHF',
-    };
+const CTRADER_SYMBOL_MAP: Readonly<Record<string, string>> = {
+    'EURUSD': 'EURUSD',
+    'GBPUSD': 'GBPUSD',
+    'USDJPY': 'USDJPY',
+    'USDCAD': 'USDCAD',
+    'AUDUSD': 'AUDUSD',
+    'AUDCAD': 'AUDCAD',
+    'NZDUSD': 'NZDUSD',
+    'USDCHF': 'USDCHF',
+    'EURJPY': 'EURJPY',
+    'GBPJPY': 'GBPJPY',
+    'EURGBP': 'EURGBP',
+    'XAUUSD': 'XAUUSD',
+    'USOIL': 'XTIUSD',
+    'BTCUSD': 'BTCUSD',
+    'AUDJPY': 'AUDJPY',
+    'GER40': 'GERMANY 40',
+    'DE40': 'GERMANY 40',
+    'JP225': 'JAPAN 225',
+    'NIKKEI225': 'JAPAN 225',
+    'JAPAN225': 'JAPAN 225',
+    'NIKKEI': 'JAPAN 225',
+    'USTECH100': 'US TECH 100',
+    'US100': 'US TECH 100',
+    'NAS100': 'US TECH 100',
+    'US30': 'US 30',
+    'DOW30': 'US 30',
+    'US500': 'US 500',
+    'SPX500': 'US 500',
+    'FRA40': 'FRANCE 40',
+    'UK100': 'UK 100',
+    'SPAIN35': 'SPAIN 35',
+    'NL25': 'NETHERLANDS 25',
+    'ITALY40': 'ITALY 40',
+    'EUROPE50': 'EUROPE 50',
+    'AUSTRALIA200': 'AUSTRALIA 200',
+    'XAGUSD': 'XAGUSD',
+    'XPTUSD': 'XPTUSD',
+    'XPDUSD': 'XPDUSD',
+    'XBRUSD': 'XBRUSD',
+    'NATGAS': 'NAT.GAS',
+    'CADJPY': 'CADJPY',
+    'GBPAUD': 'GBPAUD',
+    'AUDNZD': 'AUDNZD',
+    'EURAUD': 'EURAUD',
+    'EURCAD': 'EURCAD',
+    'GBPCAD': 'GBPCAD',
+    'AUDCHF': 'AUDCHF',
+    'GBPNZD': 'GBPNZD',
+    'CADCHF': 'CADCHF',
+    'GBPCHF': 'GBPCHF',
+    'NZDCHF': 'NZDCHF',
+    'NZDCAD': 'NZDCAD',
+    'EURNZD': 'EURNZD',
+    'NZDJPY': 'NZDJPY',
+    'CHFJPY': 'CHFJPY',
+    'EURCHF': 'EURCHF',
+};
 
-    // Try exact match first
-    if (map[t]) return map[t];
-    
-    // Try partial match
-    for (const [key, value] of Object.entries(map)) {
+// Primer ticker canónico registrado por cada nombre de símbolo cTrader (ej. 'FRANCE 40' → 'FRA40', 'JAPAN 225' → 'JP225').
+const BROKER_SYMBOL_TO_CANONICAL_TICKER: ReadonlyMap<string, string> = (() => {
+    const rev = new Map<string, string>();
+    const norm = (s: string) => s.trim().toUpperCase();
+    const strip = (s: string) => norm(s).replace(/[^A-Z0-9]/g, '');
+    for (const [ticker, brokerSym] of Object.entries(CTRADER_SYMBOL_MAP)) {
+        if (!rev.has(norm(brokerSym))) rev.set(norm(brokerSym), ticker);
+        if (!rev.has(strip(brokerSym))) rev.set(strip(brokerSym), ticker);
+    }
+    return rev;
+})();
+
+export function canonicalTickerForSymbol(tickerOrBrokerSymbol: string): string {
+    const raw = String(tickerOrBrokerSymbol || '').trim().toUpperCase();
+    if (CTRADER_SYMBOL_MAP[raw]) {
+        // Si es un alias secundario (ej. DE40 → GERMANY 40 → GER40), devolver el ticker primario de JARVIS
+        return BROKER_SYMBOL_TO_CANONICAL_TICKER.get(CTRADER_SYMBOL_MAP[raw]) ?? raw;
+    }
+    const fromBroker = BROKER_SYMBOL_TO_CANONICAL_TICKER.get(raw)
+        ?? BROKER_SYMBOL_TO_CANONICAL_TICKER.get(raw.replace(/[^A-Z0-9]/g, ''));
+    return fromBroker ?? raw;
+}
+
+/**
+ * Precarga `symbolToTicker` (symbolId → ticker canónico de JARVIS) desde el catálogo
+ * en memoria del SDK apenas conecta cTrader, evitando la ventana ciega durante el boot
+ * antes de que `initializeScanner()` termine de suscribir los 45 activos.
+ */
+export function preseedSymbolToTickerFromCatalog(client: any = ctClient): number {
+    const idMap = client?.symbols?.idToSymbol;
+    if (!idMap || typeof idMap.values !== 'function') return 0;
+    let added = 0;
+    for (const sym of idMap.values()) {
+        const symId = Number(sym?.symbolId);
+        const symName = String(sym?.symbolName || '').trim().toUpperCase();
+        if (!Number.isFinite(symId) || symId <= 0 || !symName) continue;
+        if (symbolToTicker.has(symId)) continue;
+        const canonical = BROKER_SYMBOL_TO_CANONICAL_TICKER.get(symName)
+            ?? BROKER_SYMBOL_TO_CANONICAL_TICKER.get(symName.replace(/[^A-Z0-9]/g, ''));
+        if (canonical) {
+            symbolToTicker.set(symId, canonical);
+            added++;
+        }
+    }
+    if (added > 0) {
+        console.log(`[CTRADER] 🗺️ Catálogo symbolId→ticker precargado al conectar (${added} símbolos).`);
+    }
+    return added;
+}
+
+/**
+ * Map JARVIS/TradingView ticker names to cTrader symbol names (idempotente).
+ */
+export function mapToCTraderSymbol(ticker: string): string {
+    const t = String(ticker || '').trim().toUpperCase();
+    if (CTRADER_SYMBOL_MAP[t]) return CTRADER_SYMBOL_MAP[t];
+
+    // Idempotencia: si el caller ya pasó el nombre de cTrader (ej. 'FRANCE 40', 'US 500', 'NAT.GAS'), devolver sin warning.
+    const fromBroker = BROKER_SYMBOL_TO_CANONICAL_TICKER.get(t)
+        ?? BROKER_SYMBOL_TO_CANONICAL_TICKER.get(t.replace(/[^A-Z0-9]/g, ''));
+    if (fromBroker && CTRADER_SYMBOL_MAP[fromBroker]) {
+        return CTRADER_SYMBOL_MAP[fromBroker];
+    }
+
+    for (const [key, value] of Object.entries(CTRADER_SYMBOL_MAP)) {
         if (t.includes(key)) return value;
     }
-    
-    // Fallback: return as-is
+
     console.warn(`[CTRADER] ⚠️ Símbolo ${ticker} no mapeado. Usando tal cual.`);
     return t;
 }

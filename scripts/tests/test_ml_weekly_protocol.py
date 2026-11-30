@@ -70,8 +70,8 @@ class WeeklyDryRunTests(unittest.TestCase):
             manifest.write_text(json.dumps(MANIFEST))
             snapshot = root / "trades.json"
             raw = {"provenance": "declared_synthetic_fixture"}
-            for partition, start, count in [("train", 100, 40), ("validation", 200, 24)]:
-                raw[partition] = [trade(start+i*2, start+i*2+1, "WIN" if i % 2 else "LOSS",
+            for partition, start, count in [("train", 100, 50), ("validation", 200, 24)]:
+                raw[partition] = [trade(start+i, start+i+1, "WIN" if i % 2 else "LOSS",
                                         1.0 if i % 2 else -1.0) for i in range(count)]
             snapshot.write_text(json.dumps(raw))
             artifacts = root / "artifacts"
@@ -266,7 +266,7 @@ class PromotionGuardTests(unittest.TestCase):
             self.assertEqual(weekly.promote_candidate(**kwargs, allow_promotion=True), "PROMOTED")
             self.assertEqual(target.read_bytes(), output.read_bytes())
             self.assertEqual(target.stat().st_mode & 0o777, original_mode)
-            self.assertEqual(json.loads(target.read_text())["meta"]["train_samples"], 40)
+            self.assertEqual(json.loads(target.read_text())["meta"]["train_samples"], 50)
             self.assertFalse(json.loads(target.read_text())["meta"]["refit_on_validation"])
             self.assertFalse((directory / "ml_model.json").exists())
             # A concurrent old-model change is a HOLD, never a blind overwrite.
