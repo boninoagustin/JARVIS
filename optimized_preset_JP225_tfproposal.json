@@ -1,6 +1,6 @@
 {
   "ticker": "JP225",
-  "generatedAt": "2026-11-21T03:58:42.390Z",
+  "generatedAt": "2026-11-29T17:14:57.498Z",
   "engine": "motor-TS canónico (export_smc_csv) — mismo mundo que el refresh semanal",
   "baseline": {
     "blocks": {
@@ -30,11 +30,11 @@
       }
     },
     "metrics": {
-      "trades": 409,
-      "wins": 188,
-      "wr": 0.45965770171149145,
-      "pf": 1.1715317427009795,
-      "exp": 0.08922392423027577,
+      "trades": 433,
+      "wins": 198,
+      "wr": 0.45727482678983833,
+      "pf": 1.1597925231176356,
+      "exp": 0.08383962353503854,
       "maxDD": 13.87584279213472,
       "maxAbsR": 1.4999998276669764
     }
@@ -67,16 +67,16 @@
       }
     },
     "metrics": {
-      "trades": 409,
-      "wins": 188,
-      "wr": 0.45965770171149145,
-      "pf": 1.1715317427009795,
-      "exp": 0.08922392423027577,
+      "trades": 433,
+      "wins": 198,
+      "wr": 0.45727482678983833,
+      "pf": 1.1597925231176356,
+      "exp": 0.08383962353503854,
       "maxDD": 13.87584279213472,
       "maxAbsR": 1.4999998276669764
     }
   },
   "verdict": "HOLD",
   "reason": "sin mejora suficiente vs baseline",
-  "elapsedSec": 3176
+  "elapsedSec": 2285
 }

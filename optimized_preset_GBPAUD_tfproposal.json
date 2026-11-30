@@ -1,6 +1,6 @@
 {
   "ticker": "GBPAUD",
-  "generatedAt": "2026-11-21T03:04:28.076Z",
+  "generatedAt": "2026-11-29T16:36:02.536Z",
   "engine": "motor-TS canónico (export_smc_csv) — mismo mundo que el refresh semanal",
   "baseline": {
     "blocks": {
@@ -30,12 +30,12 @@
       }
     },
     "metrics": {
-      "trades": 159,
-      "wins": 97,
-      "wr": 0.610062893081761,
-      "pf": 1.9930449572940874,
-      "exp": 0.3587323028080753,
-      "maxDD": 5.2125606295274665,
+      "trades": 175,
+      "wins": 108,
+      "wr": 0.6171428571428571,
+      "pf": 2.0336418619703305,
+      "exp": 0.36972911347009246,
+      "maxDD": 6.997976878926785,
       "maxAbsR": 2.2715740740741808
     }
   },
@@ -67,16 +67,16 @@
       }
     },
     "metrics": {
-      "trades": 159,
-      "wins": 97,
-      "wr": 0.610062893081761,
-      "pf": 1.9930449572940874,
-      "exp": 0.3587323028080753,
-      "maxDD": 5.2125606295274665,
+      "trades": 175,
+      "wins": 108,
+      "wr": 0.6171428571428571,
+      "pf": 2.0336418619703305,
+      "exp": 0.36972911347009246,
+      "maxDD": 6.997976878926785,
       "maxAbsR": 2.2715740740741808
     }
   },
   "verdict": "HOLD",
   "reason": "sin mejora suficiente vs baseline",
-  "elapsedSec": 1596
+  "elapsedSec": 1227
 }
