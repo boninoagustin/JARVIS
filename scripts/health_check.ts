@@ -185,6 +185,68 @@ async function checkWinRate() {
 // Política vieja (solo-5M hardcodeado, US500 off) reemplazada el 10-sep: el paso 8 del
 // dominical decide apagar/activar por DATOS (minScore=99 apaga, minScore=4 reactiva).
 // El check valida que Firestore refleje la última propuesta del trigger-state.
+export function evaluateConfigsHealth(
+  cfgs: Record<string, any>,
+  triggerProposal: any | null,
+): Item {
+  const problems: string[] = [];
+  // JP225 sigue on (decisión vigente) y USDCAD jamás puede quedar enabled=true (WATCH-only)
+  if (cfgs['JP225'] && cfgs['JP225'].enabled !== true) {
+    problems.push('JP225 debería estar enabled=true');
+  }
+  if (cfgs['USDCAD'] && cfgs['USDCAD'].enabled === true) {
+    problems.push('USDCAD tiene guardia WATCH-only pero figura enabled=true');
+  }
+
+  let proposalNote = '';
+  if (triggerProposal && typeof triggerProposal === 'object') {
+    const isApplied = triggerProposal.applied === true || triggerProposal.status === 'APPLIED';
+    const disables = Array.isArray(triggerProposal.disables) ? triggerProposal.disables : [];
+    const enables = Array.isArray(triggerProposal.enables) ? triggerProposal.enables : [];
+    if (isApplied) {
+      const SESS = ['ASIA', 'LONDON', 'NY', 'OFF'];
+      for (const p of disables) {
+        const cfg = cfgs[p.ticker];
+        if (!cfg || cfg.enabled !== true) continue;
+        const s = (cfg.sessions || {}) as Record<string, any>;
+        const targetSessions = p.session && SESS.includes(p.session) ? [p.session] : SESS;
+        for (const sess of targetSessions) {
+          const blk = s[sess]?.[p.trigger];
+          if (blk && blk.enabled !== false && blk.minScore < 99) {
+            problems.push(`${p.ticker}/${sess}/${p.trigger} debería estar apagado (enabled=false o minScore>=99), tiene minScore=${blk.minScore}`);
+          }
+        }
+      }
+      const EXCLUDE = new Set(['GBPJPY:oteBos5m']);
+      for (const p of enables) {
+        if (EXCLUDE.has(`${p.ticker}:${p.trigger}`)) continue;
+        const cfg = cfgs[p.ticker];
+        if (!cfg || cfg.enabled !== true) continue;
+        const s = (cfg.sessions || {}) as Record<string, any>;
+        const targetSessions = p.session && SESS.includes(p.session) ? [p.session] : SESS;
+        const states = targetSessions.map((sess: string) => s[sess]?.[p.trigger]);
+        const allOff = states.every((b: any) => !b || b.enabled === false || b.minScore >= 99);
+        if (allOff) problems.push(`${p.ticker}.${p.trigger} debería estar activado tras aplicar trigger-state`);
+      }
+    } else if (disables.length > 0 || enables.length > 0) {
+      proposalNote = ` · propuesta semanal sin auto-apply (${disables.length} apagar / ${enables.length} activar pendientes de revisión)`;
+    }
+  }
+
+  if (problems.length === 0) {
+    return {
+      check: 'configs',
+      status: 'PASS',
+      detail: `Configs coherentes (JP225 activo, USDCAD bloqueado en WATCH${proposalNote})`,
+    };
+  }
+  return {
+    check: 'configs',
+    status: 'FAIL',
+    detail: problems.slice(0, 6).join('; '),
+  };
+}
+
 async function checkConfigs() {
   if (!db) return;
   try {
@@ -192,41 +254,10 @@ async function checkConfigs() {
     const cfgs: Record<string, any> = {};
     snap.docs.forEach((d: any) => { cfgs[d.id] = d.data(); });
 
-    const problems: string[] = [];
-    // JP225 sigue on (decisión vigente)
-    if (cfgs['JP225'] && cfgs['JP225'].enabled !== true) problems.push('JP225 debería estar enabled=true');
-
-    // Coherencia con el trigger-state aplicado (reports/loser_triggers_proposal.json)
     const stPath = '/opt/JARVIS/scripts/periodic_opt/reports/loser_triggers_proposal.json';
-    if (fs.existsSync(stPath)) {
-      const st = JSON.parse(fs.readFileSync(stPath, 'utf8'));
-      const SESS = ['ASIA', 'LONDON', 'NY', 'OFF'];
-      for (const p of (st.disables || [])) {
-        const cfg = cfgs[p.ticker]; if (!cfg) continue;
-        const s = (cfg.sessions || {}) as Record<string, any>;
-        for (const sess of SESS) {
-          const blk = s[sess]?.[p.trigger];
-          if (blk && blk.minScore < 99) problems.push(`${p.ticker}/${sess}/${p.trigger} debería estar apagado (minScore>=99), tiene ${blk.minScore}`);
-          else if (blk && blk.enabled !== false) problems.push(`${p.ticker}/${sess}/${p.trigger} apagado con enabled!=false (panel incoherente)`);
-        }
-      }
-      // Misma exclusión que apply_trigger_state.ts: señales conflictivas no aplicadas
-      const EXCLUDE = new Set(['GBPJPY:oteBos5m']);
-      for (const p of (st.enables || [])) {
-        if (EXCLUDE.has(`${p.ticker}:${p.trigger}`)) continue;
-        const cfg = cfgs[p.ticker]; if (!cfg) continue;
-        const s = (cfg.sessions || {}) as Record<string, any>;
-        const states = SESS.map(sess => s[sess]?.[p.trigger]);
-        const allOff = states.every(b => !b || b.minScore >= 99);
-        if (allOff) problems.push(`${p.ticker}.${p.trigger} debería estar activado (propuesta del paso 8)`);
-      }
-    }
-
-    if (problems.length === 0) {
-      log('configs', 'PASS', 'Configs coherentes con el trigger-state (apagados minScore=99, activados encendidos)');
-    } else {
-      log('configs', 'FAIL', problems.slice(0, 6).join('; '));
-    }
+    const st = fs.existsSync(stPath) ? JSON.parse(fs.readFileSync(stPath, 'utf8')) : null;
+    const item = evaluateConfigsHealth(cfgs, st);
+    log(item.check, item.status, item.detail);
   } catch (e: any) {
     log('configs', 'WARN', `No se pudo leer asset_configs: ${e.message}`);
   }

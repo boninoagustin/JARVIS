@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { evaluateKronosHealthPayload } from '../health_check.js';
+import { evaluateConfigsHealth, evaluateKronosHealthPayload } from '../health_check.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -274,13 +274,59 @@ function testBotDepsAndEcosystem() {
   assert.match(ecoTxt, /\/root\/\.nvm\/versions\/node\/v24\.19\.0\/bin/);
 }
 
+function testEvaluateConfigsHealthProposalVsApplied() {
+  const cfgs = {
+    JP225: { enabled: true },
+    USDCAD: { enabled: false },
+    AUDCHF: {
+      enabled: false,
+      sessions: { ASIA: { oteChoch15m: { enabled: false, minScore: 8 } } },
+    },
+    EURUSD: {
+      enabled: true,
+      sessions: { NY: { bos5m: { enabled: true, minScore: 4 } } },
+    },
+  };
+
+  // Unapplied PROPUESTA (Golden Rule default from run_weekly.py) must NOT fail health_check
+  const propRes = evaluateConfigsHealth(cfgs, {
+    status: 'PROPUESTA',
+    disables: [
+      { ticker: 'AUDCHF', session: 'ASIA', trigger: 'oteChoch15m' },
+      { ticker: 'EURUSD', session: 'NY', trigger: 'bos5m' },
+    ],
+    enables: [],
+  });
+  assert.equal(propRes.status, 'PASS');
+  assert.match(propRes.detail, /propuesta semanal sin auto-apply/);
+
+  // USDCAD enabled=true MUST fail immediately
+  const badUsdcad = evaluateConfigsHealth({ ...cfgs, USDCAD: { enabled: true } }, null);
+  assert.equal(badUsdcad.status, 'FAIL');
+  assert.match(badUsdcad.detail, /USDCAD/);
+
+  // Applied trigger-state with live enabled=true ticker still active MUST fail, while WATCH (enabled=false) is ignored
+  const appliedFail = evaluateConfigsHealth(cfgs, {
+    status: 'APPLIED',
+    applied: true,
+    disables: [
+      { ticker: 'AUDCHF', session: 'ASIA', trigger: 'oteChoch15m' },
+      { ticker: 'EURUSD', session: 'NY', trigger: 'bos5m' },
+    ],
+    enables: [],
+  });
+  assert.equal(appliedFail.status, 'FAIL');
+  assert.match(appliedFail.detail, /EURUSD\/NY\/bos5m/);
+}
+
 async function main() {
   testEvaluateKronosHealthPayload();
+  testEvaluateConfigsHealthProposalVsApplied();
   testKronosMainPythonHealthAndValidation();
   await testOptimizeTickerHotReloadFirst();
   testDailyGitAutobackup();
   testBotDepsAndEcosystem();
-  console.log('TEST_P5_KRONOS_AND_HYGIENE_OK (5/5 suites passed)');
+  console.log('TEST_P5_KRONOS_AND_HYGIENE_OK (6/6 suites passed)');
 }
 
 main().catch((err) => {
